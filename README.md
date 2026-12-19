@@ -1,5 +1,14 @@
 # canvas-brief
 
+> [!WARNING]
+> **This project is no longer maintained. Use at your own risk.**
+>
+> It is left up as-is: no support, no fixes, no promises that it still works.
+> Canvas, Google Drive and macOS keep changing, and this code has stopped.
+>
+> **It has been merged into [FocusLockAI](https://github.com/Sollama123/FocusLockAI)**
+> — go there for the thing that is actually being worked on.
+
 MIT licensed — see [LICENSE](LICENSE).
 
 A daily study briefing built from your Canvas data and your own course files. Runs entirely on your Mac.
