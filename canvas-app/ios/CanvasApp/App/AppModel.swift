@@ -48,6 +48,7 @@ final class AppModel {
 
     init() {
         isLocked = settings.lockEnabled
+        if !settings.schoolSources.isEmpty { tab = .school } // open on what is due
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-demo") { isLocked = false } // screenshot runs only
         QuickAdd.selfCheck()
@@ -574,10 +575,11 @@ final class AppModel {
     func syncIfStale() async {
         guard !isLocked, store != nil, settings.canvas != nil || settings.classroom != nil || settings.moodle != nil,
               Date.now.timeIntervalSince(lastSync ?? .distantPast) > 30 * 60 else { return }
-        await syncSources()
+        // Nobody asked for this one, so being offline is not worth an alert. School shows what it could not load.
+        await syncSources(quiet: true)
     }
 
-    func syncSources() async {
+    func syncSources(quiet: Bool = false) async {
         guard let store, !isSyncing else { return }
         isSyncing = true
         defer { isSyncing = false }
@@ -596,9 +598,10 @@ final class AppModel {
         if let notion = settings.notion { await replace("notion") { try await notion.openItems() } }
         if Google.isConnected, let google = settings.google { await replace("google tasks") { try await google.openTasks() } }
 
-        lastSync = .now
+        // A failed sync is not a sync: the next time the app opens it tries again.
+        if problems.isEmpty { lastSync = .now }
         reload()
-        if !problems.isEmpty { errorMessage = problems.joined(separator: "\n") }
+        if !problems.isEmpty, !quiet { errorMessage = problems.joined(separator: "\n") }
     }
 
     private func pushToApps(_ set: ChangeSet) async {

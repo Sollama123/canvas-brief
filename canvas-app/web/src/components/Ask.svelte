@@ -8,13 +8,16 @@
   let draft = $state(untrack(() => value ?? ''));
   let answer = null;
 
-  const show = (node) => { node.showModal(); };
+  const show = (node) => {
+    node.showModal();
+    node.querySelector('input')?.select(); // typing replaces the old name
+  };
   function submit() {
     answer = typing ? draft.trim() || null : true;
   }
   function close() {
+    done(answer); // before the props go away with the dialog
     app.dialog = null;
-    done(answer);
   }
 </script>
 
@@ -22,7 +25,7 @@
   <form method="dialog" onsubmit={submit}>
     <h2 id="ask-title">{title}</h2>
     {#if text}<p>{text}</p>{/if}
-    {#if typing}<input class="field" bind:value={draft} aria-labelledby="ask-title" onfocus={(e) => e.currentTarget.select()} />{/if}
+    {#if typing}<input class="field" bind:value={draft} aria-labelledby="ask-title" />{/if}
     <div class="buttons">
       <button type="button" class="button quiet" onclick={(e) => e.currentTarget.closest('dialog').close()}>Cancel</button>
       <button class="button" class:danger>{action}</button>

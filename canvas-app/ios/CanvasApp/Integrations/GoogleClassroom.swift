@@ -4,6 +4,7 @@ import Foundation
 struct GoogleClassroom: SchoolSource {
     let google: Google
     var sourceName: String { "Google Classroom" }
+    var idPrefix: String { "classroom" }
     private let base = "https://classroom.googleapis.com/v1"
 
     private static let cache = TTLCache<[SchoolAssignment]>(ttl: 120)

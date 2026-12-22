@@ -39,7 +39,7 @@
 <p class="footnote intro">School work due in the next two weeks, fitted into 4–9 PM each evening, earliest deadline first. It does not know your calendar, so move what clashes.</p>
 
 {#if plan.blocks.length}
-  <button class="button quiet" onclick={download}>Download for your calendar (.ics)</button>
+  <p class="intro"><button class="button quiet" onclick={download}>Download for your calendar (.ics)</button></p>
 {/if}
 
 {#if plan.at_risk.length}
@@ -60,7 +60,7 @@
         <span class="label">{b.title}</span>
         <span class="time">{clock(b.start)} – {clock(b.end)}</span>
         {#if mins(b) > 0}
-          <button class="link" onclick={() => log(b)} aria-label="Log {mins(b)} minutes on {b.title}">Log {mins(b)} min</button>
+          <button class="link" onclick={() => log(b)} aria-label="Log {mins(b)} min on {b.title}">Log {mins(b)} min</button>
         {/if}
       </div>
     {/each}

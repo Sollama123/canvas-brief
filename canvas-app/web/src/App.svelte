@@ -197,6 +197,7 @@
 
 <div class="shell" class:main-open={hash !== 'lists' || !!search} class:inspecting={!!selected}>
   <aside class="sidebar" aria-label="Lists">
+    <h1 class="phone-title">Canvas App</h1>
     <input class="field search" type="search" placeholder="Search" bind:value={search} bind:this={searchEl} aria-label="Search tasks" />
 
     <nav class="views" aria-label="Views">
@@ -277,7 +278,7 @@
         {/each}
       {/key}
       {#if total > limit}
-        <button class="button quiet" onclick={() => (limit += 200)}>Show more ({total - limit} left)</button>
+        <p><button class="button quiet" onclick={() => (limit += 200)}>Show more ({total - limit} left)</button></p>
       {/if}
       {#if isNew && !search}
         <ImportCanvas />
@@ -320,6 +321,7 @@
 
   .sidebar { background: var(--bg); padding: 14px 10px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; border-right: .5px solid var(--separator); }
   .sidebar-heading { font: 600 13px var(--display); color: var(--secondary); margin: 6px 10px -8px; }
+  .phone-title { display: none; }
   .views { display: flex; flex-direction: column; gap: 1px; }
   .foot { margin-top: auto; padding-top: 10px; }
   .list-row { display: flex; align-items: center; gap: 10px; border-radius: 9px; padding: 5px 10px; min-height: 36px; color: inherit; text-decoration: none; }
@@ -363,6 +365,7 @@
     .main { display: none; padding: calc(10px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) calc(80px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left)); }
     .sidebar { padding: calc(14px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left)); }
     .list-row { min-height: 44px; }
+    .phone-title { display: block; font: 700 32px/1.15 var(--display); margin: 4px 10px 0; }
     .head-search { display: block; }
     .shell.main-open .sidebar { display: none; }
     .shell.main-open .main { display: block; }

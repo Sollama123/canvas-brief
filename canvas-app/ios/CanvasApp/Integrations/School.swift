@@ -39,6 +39,8 @@ struct SchoolAnnouncement: Identifiable, Hashable {
 
 protocol SchoolSource {
     var sourceName: String { get }
+    /// What its ids start with: "canvas", "classroom" or "moodle".
+    var idPrefix: String { get }
     func courses() async throws -> [SchoolCourse]
     func missing(in courses: [SchoolCourse]) async throws -> [SchoolAssignment]
     func announcements(in courses: [SchoolCourse]) async throws -> [SchoolAnnouncement]
@@ -58,4 +60,31 @@ extension SchoolAssignment {
 func courseCode(_ course: String) -> String {
     if let r = course.range(of: #"^[A-Z]{2,5}\s?\d{2,4}[A-Z]?"#, options: .regularExpression) { return String(course[r]) }
     return course.isEmpty ? "Inbox" : course
+}
+
+/// One platform's answer. A part is nil when it could not be loaded, which is not the same as empty.
+struct SchoolLoad {
+    let prefix: String
+    var courses: [SchoolCourse]?
+    var missing: [SchoolAssignment]?
+    var news: [SchoolAnnouncement]?
+    var problems: [String] = []
+
+    init(_ source: any SchoolSource) async {
+        prefix = source.idPrefix
+        do {
+            let c = try await source.courses()
+            courses = c
+            async let m = source.missing(in: c)
+            async let n = source.announcements(in: c)
+            do { missing = try await m } catch { problems.append("\(source.sourceName), missing work: \(error.localizedDescription)") }
+            do { news = try await n } catch { problems.append("\(source.sourceName), announcements: \(error.localizedDescription)") }
+        } catch {
+            problems.append("\(source.sourceName): \(error.localizedDescription)")
+        }
+    }
+
+    static func merge<T>(_ loads: [SchoolLoad], _ part: KeyPath<SchoolLoad, [T]?>, old: [T], id: (T) -> String) -> [T] {
+        loads.flatMap { load in load[keyPath: part] ?? old.filter { id($0).hasPrefix(load.prefix + ":") } }
+    }
 }

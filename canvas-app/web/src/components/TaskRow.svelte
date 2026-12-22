@@ -31,7 +31,7 @@
 </li>
 
 <style>
-  li { content-visibility: auto; contain-intrinsic-size: auto 56px; display: flex; align-items: flex-start; gap: 12px; padding: 9px 0 9px 2px; border-bottom: .5px solid var(--separator); }
+  li { display: flex; align-items: flex-start; gap: 12px; padding: 9px 0 9px 2px; border-bottom: .5px solid var(--separator); }
   li.selected { background: var(--selected); border-radius: 10px; margin: 0 -8px; padding-left: 10px; padding-right: 8px; }
   .check {
     width: 22px; height: 22px; border-radius: 50%; flex: none; margin-top: 1px; padding: 0;

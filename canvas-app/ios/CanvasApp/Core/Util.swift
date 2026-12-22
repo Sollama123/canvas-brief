@@ -8,16 +8,43 @@ enum HTTP {
     }
 
     /// GET every page of a list API that paginates with `Link: <…>; rel="next"` (Canvas does).
-    static func jsonPages(_ url: URL, headers: [String: String] = [:], maxPages: Int = 10) async throws -> [Any] {
+    /// All pages or an error: a list cut short would look like work that is not there.
+    static func jsonPages(_ url: URL, headers: [String: String] = [:], maxPages: Int = 100) async throws -> [Any] {
         var items: [Any] = []
         var next: URL? = url
         for _ in 0..<maxPages {
-            guard let page = next else { break }
+            guard let page = next else { return items }
+            // The token goes along, so a page on another server is refused.
+            guard sameSite(page, url) else { throw AIError("\(url.host() ?? "The server") pointed to another server for more results.") }
             let (json, response) = try await send(page, method: "GET", headers: headers, body: nil, form: nil)
-            items += json as? [Any] ?? []
+            guard let rows = json as? [Any] else { throw AIError("\(url.host() ?? "The server") did not answer with a list. Check the address.") }
+            items += rows
             next = nextLink(response.value(forHTTPHeaderField: "Link"))
         }
-        return items
+        if next == nil { return items }
+        throw AIError("\(url.host() ?? "The server") sent too many pages of results.")
+    }
+
+    static func sameSite(_ a: URL, _ b: URL) -> Bool {
+        a.scheme == b.scheme && a.host() == b.host() && a.port == b.port
+    }
+
+    /// Seconds to wait before asking again, or nil when asking again will not help. Canvas throttles
+    /// with 429, and older servers with a 403 that says "Rate Limit Exceeded".
+    static func retryDelay(status: Int, retryAfter: String?, body: Data, attempt: Int) -> Double? {
+        let throttled = status == 429 || (status == 403 && String(decoding: body.prefix(400), as: UTF8.self).lowercased().contains("rate limit"))
+        guard attempt < 3, throttled || (500...504).contains(status) else { return nil }
+        return min(retryAfter.flatMap(Double.init) ?? pow(2, Double(attempt)), 20)
+    }
+
+    /// Follows redirects, but never takes credentials to another server.
+    private final class SameSiteRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest) async -> URLRequest? {
+            guard let from = task.originalRequest, from.value(forHTTPHeaderField: "Authorization") != nil,
+                  let a = from.url, let b = request.url, !HTTP.sameSite(a, b) else { return request }
+            return nil
+        }
     }
 
     static func nextLink(_ header: String?) -> URL? {
@@ -41,8 +68,18 @@ enum HTTP {
             c.queryItems = form.map { URLQueryItem(name: $0, value: $1) }
             request.httpBody = Data((c.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B").utf8)
         }
-        let (data, urlResponse) = try await URLSession.shared.data(for: request)
-        guard let response = urlResponse as? HTTPURLResponse else { throw AIError("No response from \(url.host() ?? "server").") }
+        var attempt = 0
+        var data: Data, response: HTTPURLResponse
+        while true {
+            let (body, answer) = try await URLSession.shared.data(for: request, delegate: SameSiteRedirects())
+            guard let http = answer as? HTTPURLResponse else { throw AIError("No response from \(url.host() ?? "server").") }
+            (data, response) = (body, http)
+            // Only reads are repeated: a second POST could create a second task.
+            guard method == "GET", let wait = retryDelay(status: http.statusCode, retryAfter: http.value(forHTTPHeaderField: "Retry-After"),
+                                                         body: body, attempt: attempt) else { break }
+            attempt += 1
+            try await Task.sleep(for: .seconds(wait))
+        }
         let status = response.statusCode
         let json = data.isEmpty ? [String: Any]() : (try? JSONSerialization.jsonObject(with: data)) ?? [String: Any]()
         guard (200..<300).contains(status) else {
@@ -96,9 +133,7 @@ enum Due {
     /// RFC 3339 from web APIs (UTC) to a local due string.
     static func fromISO8601(_ s: String?) -> String? {
         guard let s else { return nil }
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let d = f.date(from: s) ?? ISO8601DateFormatter().date(from: s)
+        let d = (try? Date(s, strategy: .iso8601)) ?? (try? Date(s, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
         return d.map { string($0, hasTime: true) }
     }
 

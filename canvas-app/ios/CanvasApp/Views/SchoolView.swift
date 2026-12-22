@@ -19,35 +19,25 @@ final class SchoolData {
         guard !loading else { return }
         loading = true
         defer { loading = false }
-        typealias Loaded = (courses: [SchoolCourse], missing: [SchoolAssignment], news: [SchoolAnnouncement], problem: String?)
-        var courses: [SchoolCourse] = [], missing: [SchoolAssignment] = [], news: [SchoolAnnouncement] = [], problems: [String] = []
         // All platforms at once, and each platform's missing work and announcements at once.
-        let results = await withTaskGroup(of: Loaded.self) { group -> [Loaded] in
-            for source in sources {
-                group.addTask {
-                    do {
-                        let c = try await source.courses()
-                        async let m = source.missing(in: c)
-                        async let n = source.announcements(in: c)
-                        return (c, (try? await m) ?? [], (try? await n) ?? [], nil)
-                    } catch {
-                        return ([], [], [], "\(source.sourceName): \(error.localizedDescription)")
-                    }
-                }
-            }
+        let results = await withTaskGroup(of: SchoolLoad.self) { group in
+            for source in sources { group.addTask { await SchoolLoad(source) } }
             return await group.reduce(into: []) { $0.append($1) }
         }
-        for r in results {
-            courses += r.courses
-            missing += r.missing
-            news += r.news
-            if let p = r.problem { problems.append(p) }
-        }
-        self.courses = courses.sorted { $0.code < $1.code }
-        self.missing = missing.sorted { (Due.date($0.due) ?? .distantPast) < (Due.date($1.due) ?? .distantPast) }
-        self.announcements = news.sorted { ($0.posted ?? .distantPast) > ($1.posted ?? .distantPast) }
+        // A part that failed keeps what was on screen: old data with a warning beats an empty "all clear".
+        courses = SchoolLoad.merge(results, \.courses, old: courses) { $0.id }.sorted { $0.code < $1.code }
+        missing = SchoolLoad.merge(results, \.missing, old: missing) { $0.id }
+            .sorted { (Due.date($0.due) ?? .distantPast) < (Due.date($1.due) ?? .distantPast) }
+        announcements = SchoolLoad.merge(results, \.news, old: announcements) { $0.id }
+            .sorted { ($0.posted ?? .distantPast) > ($1.posted ?? .distantPast) }
+        let problems = results.flatMap(\.problems)
         self.problems = problems
         loadedAt = .now
+    }
+
+    /// Another account: nothing from the last one may stay.
+    func clear() {
+        (courses, missing, announcements, problems, loadedAt) = ([], [], [], [], nil)
     }
 
     func course(_ id: String) -> SchoolCourse? { courses.first { $0.id == id } }
@@ -129,10 +119,10 @@ struct SchoolView: View {
                 if isDemo && sources.isEmpty { if school.loadedAt == nil { loadDemo() } }
                 else if !sources.isEmpty {
                     // A different account or platform set must not show the old data.
-                    if school.loadedKey != key { school.loadedAt = nil }
+                    if school.loadedKey != key { school.clear() }
                     // load() is a no-op while another load runs; wait it out so loadedKey is never stamped for data that wasn't fetched.
                     while school.loading, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(200)) }
-                    if school.loadedKey != key { school.loadedAt = nil }
+                    if school.loadedKey != key { school.clear() }
                     // Switching tabs re-runs this; only refetch when the data is a few minutes old.
                     if Date.now.timeIntervalSince(school.loadedAt ?? .distantPast) > 300 {
                         await school.load(sources)
@@ -232,7 +222,7 @@ struct SchoolView: View {
             Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
         }
         let soon = upcoming
-        OwedCard(items: owed(soon), notMine: $notMine)
+        OwedCard(items: owed(soon), notMine: $notMine, checking: school.loadedAt == nil, failed: !school.problems.isEmpty)
         Section {
             ForEach(school.courses) { course in
                 NavigationLink { CourseView(course: course) } label: { GradeRow(course: course) }
@@ -333,6 +323,13 @@ private struct OwedCard: View {
     @Environment(AppModel.self) private var model
     let items: [Owed]
     @Binding var notMine: String
+    let checking: Bool
+    let failed: Bool
+
+    /// Never "all clear" on data that did not arrive.
+    private var nothingOwed: String {
+        checking ? "Checking your school work…" : failed ? "Some school work couldn't be checked" : "Nothing due in the next 7 days"
+    }
 
     var body: some View {
         let now = items.filter { $0.bucket <= .today }.count
@@ -340,7 +337,8 @@ private struct OwedCard: View {
         Section {
             VStack(alignment: .leading, spacing: 10) {
                 Text(now > 0 ? "You have \(now) thing\(now == 1 ? "" : "s") to do right now"
-                     : tomorrow > 0 ? "Nothing due today. \(tomorrow) for tomorrow" : "You're clear right now")
+                     : tomorrow > 0 ? "Nothing due today. \(tomorrow) for tomorrow"
+                     : items.isEmpty ? nothingOwed : "Nothing due today or tomorrow")
                     .font(.headline)
                 if let f = items.first {
                     VStack(alignment: .leading, spacing: 4) {
