@@ -1,0 +1,92 @@
+name: CI
+
+# Tests and builds only. Nothing here deploys or publishes anything.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Canvas Brief (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.14"] # the one macOS ships, and the newest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -W error::ResourceWarning -m unittest discover -s tests -t .
+
+  web:
+    name: Canvas App core and web
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: canvas-app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: canvas-app
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.130 # same version as core-wasm/Cargo.toml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: canvas-app/web/package-lock.json
+      - run: cargo test --locked --workspace --exclude canvas_core_wasm
+      - run: ./scripts/build-web-core.sh
+      - run: npm ci
+        working-directory: canvas-app/web
+      - run: npm test
+        working-directory: canvas-app/web
+      - run: npm run build
+        working-directory: canvas-app/web
+
+  apple:
+    name: Mac and Apple app
+    runs-on: macos-15-intel # arm64 macOS runners are often not picked up
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Canvas Brief on the Python that macOS ships
+        run: /usr/bin/python3 -m unittest discover -s tests -t .
+      - name: Choose the newest Xcode 26
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: canvas-app
+      - run: ./scripts/canvas-test.sh
+        working-directory: canvas-app
+      - run: ./scripts/build-core.sh
+        working-directory: canvas-app
+      - name: Build for the iOS Simulator and the Mac
+        working-directory: canvas-app
+        run: |
+          set -o pipefail
+          for platform in 'iOS Simulator' 'macOS'; do
+            xcodebuild -project ios/CanvasApp.xcodeproj -scheme CanvasApp -destination "generic/platform=$platform" \
+              CODE_SIGNING_ALLOWED=NO build | grep -E 'error:|BUILD'
+          done
