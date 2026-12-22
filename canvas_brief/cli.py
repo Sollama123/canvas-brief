@@ -1,30 +1,29 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import subprocess
 import sys
-import time
 import webbrowser
-from datetime import datetime, timedelta, timezone
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
-from . import briefing as briefing_mod
-from . import config, docmatch, drivescan, render, store, syncer, views
+from . import __version__, briefing, config, render, schedule, store, syncer, views
 from .canvas import Canvas, CanvasError
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-# Default launchd label. Overridable via config so a fork does not collide with
-# an existing install, and so no personal identifier ships in the source.
-DEFAULT_LAUNCH_LABEL = "com.canvasbrief.app"
+from .priority import span
 
 
-def launch_label(cfg: Optional[Dict[str, Any]] = None) -> str:
-    if cfg is None:
-        cfg = config.load()
-    return str(cfg.get("launch_agent_label") or DEFAULT_LAUNCH_LABEL)
+@contextmanager
+def _database() -> Iterator[Any]:
+    conn = store.connect()
+    try:
+        store.init(conn)
+        yield conn
+    finally:
+        conn.close()
 
 
 # --------------------------------------------------------------------- doctor
@@ -33,578 +32,261 @@ def launch_label(cfg: Optional[Dict[str, Any]] = None) -> str:
 def cmd_doctor(args: argparse.Namespace) -> int:
     cfg = config.load()
     ok = True
-    print("canvas-brief doctor")
-    print("-" * 46)
-    print("python            {}".format(sys.version.split()[0]))
-    print("config            {}".format(cfg.get("_path")))
-    print("database          {}".format(config.db_path()))
+
+    def line(label: str, text: Any) -> None:
+        print("{:<14}{}".format(label, text))
+
+    line("version", "{} (Python {})".format(__version__, sys.version.split()[0]))
+    line("data", config.home())
 
     base_url = cfg.get("canvas_base_url") or ""
-    if base_url:
-        print("canvas url        {}".format(base_url))
-    else:
-        print("canvas url        MISSING  (run: canvas-brief config set --base-url <url>)")
-        ok = False
-
+    line("Canvas", base_url or "MISSING  run: canvas-brief config --base-url <address>")
     token = config.get_token()
-    if token:
-        source = "env" if os.environ.get("CANVAS_TOKEN") else "keychain"
-        print("canvas token      found ({} chars, from {})".format(len(token), source))
-    else:
-        print("canvas token      MISSING  (see README for the Keychain command)")
-        ok = False
+    source = "environment" if os.environ.get("CANVAS_TOKEN") else "Keychain"
+    line(
+        "token",
+        "found ({})".format(source) if token else "MISSING  add it in the app, or see the README",
+    )
+    ok = bool(base_url and token)
+    left = config.token_days_left(cfg)
+    if left is not None:
+        line("", "expires in {} days".format(left) if left >= 0 else "has EXPIRED")
 
-    age = config.token_age_days(cfg)
-    if age is not None:
-        note = "renew soon" if age >= 25 else "ok"
-        print("token age         {} days ({})".format(age, note))
-
-    docs_dirs = cfg.get("docs_dirs") or []
-    if docs_dirs:
-        for directory in docs_dirs:
-            path = Path(directory).expanduser()
-            if path.is_dir():
-                count = sum(
-                    1
-                    for _current, _dirs, files in os.walk(str(path))
-                    for name in files
-                    if Path(name).suffix.lower() in drivescan.docio.DOC_EXTENSIONS
-                )
-                print("docs dir          {} ({} documents)".format(path, count))
-            else:
-                print("docs dir          {} NOT FOUND".format(path))
-                ok = False
-    else:
-        print("docs dir          none configured (optional)")
-
-    # What is actually indexed, not what is merely on disk. These can differ:
-    # Google-native stubs and zero-length cloud placeholders have no text.
-    try:
-        check = store.connect()
-        store.init(check)
-        try:
-            indexed = len(store.doc_search_rows(check))
-        finally:
-            check.close()
-        print("docs indexed      {} (searchable: canvas-brief find <words>)".format(indexed))
-        recovered = store.last_recovery()
-        if recovered:
-            print("database          RECOVERED: a corrupt file was moved to {}".format(recovered))
-    except Exception:  # noqa: BLE001 - doctor must never crash
-        pass
+    with _database() as conn:
+        for folder in cfg.get("docs_dirs") or []:
+            found = Path(folder).is_dir()
+            line(
+                "folder",
+                "{} ({})".format(
+                    folder,
+                    "{} files indexed".format(store.count_docs_under(conn, folder))
+                    if found
+                    else "NOT FOUND",
+                ),
+            )
+            ok = ok and found
+    line("daily sync", "on" if schedule.installed(cfg) else "off")
 
     if base_url and token:
-        print("-" * 46)
         try:
             client = Canvas(base_url, token)
-            user = client.self_user()
-            print("authenticated as  {} ({})".format(user.get("name"), user.get("id")))
-            courses = client.courses()
-            print("active courses    {}".format(len(courses)))
-            for course in courses[:8]:
-                print("                  - {}".format(course.get("name")))
-            now = datetime.now(timezone.utc)
-            items = client.planner_items(
-                (now - timedelta(days=1)).date().isoformat(),
-                (now + timedelta(days=14)).date().isoformat(),
-            )
-            print("planner items     {} (next 14 days)".format(len(items)))
-            print("rate limit left   {}".format(client.rate_remaining))
-            config.mark_token_registered(cfg)
-            config.save(cfg)
+            line("signed in as", client.self_user().get("name"))
+            line("courses", len(client.courses()))
         except CanvasError as exc:
-            print("canvas check      FAILED: {}".format(exc))
+            line("Canvas check", "FAILED: {}".format(exc))
             ok = False
 
-    print("-" * 46)
-    print("result            {}".format("ready" if ok else "needs attention"))
+    print("\n" + ("Ready." if ok else "Needs attention."))
     return 0 if ok else 1
 
 
-# ----------------------------------------------------------------------- sync
+# --------------------------------------------------------------- sync and brief
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
-    cfg = config.load()
-    conn = store.connect()
-    store.init(conn)
     try:
-        result = syncer.run(
-            conn,
-            cfg,
-            verbose=getattr(args, "verbose", False),
-            skip_docs=getattr(args, "skip_docs", False),
-            progress=lambda message: print(message),
-        )
+        with _database() as conn:
+            result = syncer.run(
+                conn,
+                config.load(),
+                verbose=getattr(args, "verbose", False),
+                skip_docs=getattr(args, "skip_docs", False),
+                progress=print,
+            )
     except syncer.SyncError as exc:
-        print("sync failed: {}".format(exc))
-        return 1
-    finally:
-        conn.close()
-
-    for problem in result.get("problems") or []:
+        print("Sync failed: {}".format(exc), file=sys.stderr)
+        return 2 if exc.token_rejected else 1
+    for problem in result["problems"]:
         print("warning: {}".format(problem))
-    print("done {}".format(json.dumps(result.get("counts") or {}, sort_keys=True)))
+    print("done {}".format(json.dumps(result["counts"], sort_keys=True)))
     return 0
 
 
-# ---------------------------------------------------------------------- brief
+def _write_brief(conn: Any, cfg: Dict[str, Any], output: Optional[str] = None) -> Path:
+    warnings: List[str] = list(store.last_sync_problems(conn))
+    left = config.token_days_left(cfg)
+    if left is not None and left <= 7:
+        warnings.append(
+            "Your Canvas token runs out {}. Make a new one in Canvas.".format(
+                "in {} days".format(left)
+                if left > 0
+                else "today"
+                if left == 0
+                else "soon or already has"
+            )
+        )
+    last_sync = store.get_meta(conn, "last_sync")
+    if not last_sync:
+        warnings.append("Nothing synced yet. Run: canvas-brief sync")
+    target = Path(output) if output else config.brief_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        render.build(briefing.assemble(conn, cfg), last_sync=last_sync, warnings=warnings),
+        encoding="utf-8",
+    )
+    return target
 
 
 def cmd_brief(args: argparse.Namespace) -> int:
-    cfg = config.load()
-    conn = store.connect()
-    store.init(conn)
-
-    now = datetime.now(timezone.utc)
-    data = briefing_mod.assemble(conn, cfg, now=now)
-
-    warnings: List[str] = []
-    age = config.token_age_days(cfg)
-    if age is not None and age >= 28:
-        warnings.append(
-            "Your Canvas token is {} days old and Canvas expires these at 30 days. "
-            "Generate a new one before the next sync.".format(age)
-        )
-
-    last_sync_raw = store.get_meta(conn, "last_sync")
-    last_sync_text = None
-    if last_sync_raw:
-        try:
-            last_sync_text = datetime.fromisoformat(last_sync_raw).astimezone().strftime(
-                "%a %d %b, %H:%M"
-            )
-        except ValueError:
-            last_sync_text = last_sync_raw
-
-    if not data["all_items"] and not data["courses"]:
-        warnings.append(
-            "Nothing synced yet. Run: canvas-brief sync"
-        )
-
-    page = render.build(data, cfg, last_sync=last_sync_text, token_age=age, warnings=warnings)
-    target = Path(args.output) if args.output else config.brief_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(page, encoding="utf-8")
-    conn.close()
-
+    with _database() as conn:
+        target = _write_brief(conn, config.load(), args.output)
     print("brief written to {}".format(target))
     if args.open:
-        webbrowser.open(target.as_uri())
+        webbrowser.open(target.resolve().as_uri())
     return 0
 
 
-# ------------------------------------------------------------------- schedule
+def _summarize(data: Dict[str, Any]) -> str:
+    """One short line for a notification: the one next thing, then the counts."""
+    focus = data["focus"]
+    if not focus:
+        return data["headline"]
+    hours = focus["hours"]
+    when = "{} late".format(span(-hours)) if hours < 0 else "due in {}".format(span(hours))
+    text = "{} ({}).".format(focus["title"], when)
+    counts = [
+        "{} {}".format(len(data["groups"][name]), label)
+        for name, label in (("late", "late"), ("today", "due today"))
+        if data["groups"][name]
+    ]
+    return "{} {}".format(text, ", ".join(counts)).strip()
 
 
-def _summarize(briefing: Dict[str, Any]) -> str:
-    """One short line for a notification: the single next thing, then counts."""
-    top = briefing.get("top") or []
-    overdue = int(briefing.get("overdue_count") or 0)
-    urgent = len(briefing.get("urgent") or [])
-    parts = []
-    if top:
-        first = top[0]
-        hours = first.get("hours")
-        when = ""
-        if hours is not None:
-            if hours < -48:
-                when = " ({:.0f}d late)".format(-hours / 24)
-            elif hours < 0:
-                when = " ({:.0f}h late)".format(-hours)
-            elif hours < 48:
-                when = " (in {:.0f}h)".format(hours)
-            else:
-                when = " (in {:.0f}d)".format(hours / 24)
-        parts.append("{}: {}{}".format(first.get("course") or "Next", first.get("title") or "", when))
-    tally = []
-    if overdue:
-        tally.append("{} overdue".format(overdue))
-    if urgent:
-        tally.append("{} due in 48h".format(urgent))
-    if tally:
-        parts.append(" · ".join(tally))
-    return " — ".join(parts) or "Nothing urgent right now."
+def _notify(title: str, message: str) -> None:
+    """A local macOS notification. The text is passed as data, never as script."""
+    script = (
+        "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run"
+    )
+    try:
+        subprocess.run(
+            ["osascript", "-e", script, "--", title, message], capture_output=True, timeout=10
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def cmd_daily(args: argparse.Namespace) -> int:
-    """Sync then render. This is what the scheduled job runs."""
+    """Sync, write the page, notify. This is what the scheduled job runs."""
     code = cmd_sync(args)
-    if code != 0:
-        return code
-    code = cmd_brief(argparse.Namespace(output=None, open=False))
-    if code != 0:
-        return code
-
-    # The scheduled run is the one that has to reach the student, so it — not
-    # just the in-app Refresh — posts the reminder. Local only, no network.
     cfg = config.load()
-    if not cfg.get("notify", True):
-        return 0
-    conn = store.connect()
-    store.init(conn)
-    try:
-        briefing = briefing_mod.assemble(conn, cfg)
-    finally:
-        conn.close()
-    message = _summarize(briefing)
-    script = "display notification {} with title {}".format(
-        json.dumps(message), json.dumps("Today's school work")
-    )
-    try:
-        subprocess.run(["osascript", "-e", script], capture_output=True, timeout=10)
-        print("notified: {}".format(message))
-    except (OSError, subprocess.SubprocessError):
-        pass
+    notify = cfg.get("notify", True)
+    if code == 2 and notify:
+        # Without this a token that ran out would just look like a quiet week.
+        _notify(
+            "Canvas Brief needs a new token",
+            "Canvas no longer accepts the saved one. Open the app to replace it.",
+        )
+    if code != 0:
+        return code
+    with _database() as conn:
+        _write_brief(conn, cfg)
+        if notify:
+            _notify("Today's school work", _summarize(briefing.assemble(conn, cfg)))
     return 0
+
+
+# ------------------------------------------------------------------- documents
 
 
 def cmd_ingest(args: argparse.Namespace) -> int:
     """Copy documents from a synced cloud folder into a local one.
 
-    The destination should be somewhere macOS does not protect (a home-root
-    folder), so the scheduled rescan can read it without any permission grant.
+    The destination should be somewhere macOS does not protect (a folder
+    directly in your home folder), so the scheduled job can read it.
     """
-    from . import ingest as ingest_mod
+    from . import ingest
 
     cfg = config.load()
     sources = args.source or cfg.get("ingest_from") or []
     if not sources:
-        print("Nothing to ingest. Pass --source /path, or set ingest_from in config.")
-        return 0
+        print("Nothing to copy. Pass --source /path/to/folder.")
+        return 1
     dest = args.dest or cfg.get("ingest_to") or str(Path.home() / "School")
-
-    result = ingest_mod.copy_documents(sources, dest, progress=print)
+    result = ingest.copy_documents(
+        sources, dest, progress=print, max_files=int(cfg["ingest_max_files"])
+    )
     for message in result["failed"][:10]:
         print("  ! {}".format(message))
+    return 0 if args.no_scan else cmd_rescan(args)
 
-    conn = store.connect()
-    store.init(conn)
-    try:
-        # Index the Google-native files as links, so Docs/Sheets/Slides show up
-        # even though they are pointers, not files.
-        links = views.index_drive_links(conn, cfg)
-        print("drive links indexed: {}".format(links))
 
-        # Index what we just copied, so the briefing reflects it immediately.
-        if not args.no_scan:
-            report = syncer.scan_documents(conn, cfg, note=print if args.verbose else None)
-            print(
-                "rescan: {} files | new {} | changed {} | removed {}".format(
-                    report["scanned"], len(report["new"]), len(report["changed"]), len(report["removed"])
-                )
-            )
-    finally:
-        conn.close()
+def cmd_rescan(args: argparse.Namespace) -> int:
+    """Look through the document folders again. Does not contact Canvas."""
+    with _database() as conn:
+        report = syncer.scan_documents(conn, config.load(), note=print if args.verbose else None)
+    print(
+        "{} files | {} Google documents | new {} | changed {} | removed {}".format(
+            report["scanned"],
+            report["links"],
+            len(report["new"]),
+            len(report["changed"]),
+            len(report["removed"]),
+        )
+    )
+    if report["cloud_only"]:
+        print("{} files are in the cloud but not on this Mac".format(len(report["cloud_only"])))
+    for message in report["errors"][:5]:
+        print("could not read {}; what was indexed there is kept".format(message))
+    return 1 if report["errors"] else 0
+
+
+def cmd_find(args: argparse.Namespace) -> int:
+    """Search your indexed documents. Works offline."""
+    with _database() as conn:
+        found = views.search(conn, config.load(), args.query)
+    results = found["files"][: args.limit]
+    if not results:
+        print("no file matches '{}' ({} indexed)".format(args.query, found["indexed"]))
+        return 1
+    for hit in results:
+        print("{:<7}{}".format(hit["kind"], hit["title"]))
+        print("       {}".format((hit["folder"] or "Google Drive").replace(str(Path.home()), "~")))
+        if args.text and hit["snippet"]:
+            print("       {}".format(hit["snippet"]))
     return 0
+
+
+# -------------------------------------------------------- calendar and schedule
 
 
 def cmd_export_ics(args: argparse.Namespace) -> int:
     """Write the suggested work sessions to an .ics file. No calendar is touched."""
-    conn = store.connect()
-    store.init(conn)
-    try:
-        result = views.export_sessions(conn, config.load(), open_file=bool(args.open))
-    finally:
-        conn.close()
-    if not result.get("ok"):
-        print("export failed: {}".format(result.get("error")))
+    with _database() as conn:
+        result = views.export_sessions(conn, config.load(), open_file=args.open)
+    if not result["ok"]:
+        print(result["error"])
         return 1
-    print("wrote {} session(s) to {}".format(result["count"], result["path"]))
-    print("Import it into Calendar when you're ready; nothing was added automatically.")
-    return 0
-
-
-def cmd_find(args: argparse.Namespace) -> int:
-    """Search the local document index. Read-only, offline, no Canvas."""
-    conn = store.connect()
-    store.init(conn)
-    try:
-        docs = store.doc_search_rows(conn)
-        results = docmatch.search(docs, args.query, limit=args.limit)
-    finally:
-        conn.close()
-
-    if not results:
-        print("no file matches '{}' ({} indexed)".format(args.query, len(docs)))
-        return 1
-    print("{} match(es) for '{}' of {} indexed\n".format(len(results), args.query, len(docs)))
-    for hit in results:
-        print("{}  {}".format(hit["kind"].upper().ljust(6), hit["title"]))
-        folder = hit["folder"].replace(str(Path.home()), "~")
-        print("      {}".format(folder))
-        if args.text and hit.get("snippet"):
-            print("      {}".format(hit["snippet"]))
-    return 0
-
-
-def cmd_rescan(args: argparse.Namespace) -> int:
-    """Rescan local document folders only.
-
-    Deliberately does not contact Canvas: this is the job that can run every
-    few minutes without burning API calls or hitting rate limits. It detects
-    new, changed and deleted files, and reports them.
-    """
-    cfg = config.load()
-    conn = store.connect()
-    store.init(conn)
-    try:
-        if not (cfg.get("docs_dirs") or []):
-            print("no document folders configured (add one in Settings)")
-            return 0
-        report = syncer.scan_documents(conn, cfg, note=print if args.verbose else None)
-    finally:
-        conn.close()
-
-    print(
-        "rescan: {} files | new {} | changed {} | removed {}".format(
-            report["scanned"], len(report["new"]), len(report["changed"]), len(report["removed"])
-        )
-    )
-    if report.get("cloud_only"):
-        print(
-            "note: {} file(s) are in Drive but not downloaded to this Mac".format(
-                len(report["cloud_only"])
-            )
-        )
-    if report.get("errors"):
-        print("WARNING: {} folder(s) could not be read; index left intact:".format(len(report["errors"])))
-        for message in report["errors"][:5]:
-            print("  ! {}".format(message))
-    for label, paths in (("new", report["new"]), ("changed", report["changed"]), ("removed", report["removed"])):
-        for path in paths:
-            print("  {}: {}".format(label, path))
-    return 0
-
-
-def _write_docs_plist(minutes: int, python: str, log_dir: Path, base_label: str) -> Path:
-    """A second launchd job that only rescans documents, on an interval."""
-    label = base_label + ".docs"
-    target = Path.home() / "Library" / "LaunchAgents" / (label + ".plist")
-    plist = """<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>{label}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{python}</string>
-    <string>-m</string>
-    <string>canvas_brief</string>
-    <string>rescan</string>
-  </array>
-  <key>WorkingDirectory</key><string>{root}</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PYTHONPATH</key><string>{root}</string>
-  </dict>
-  <key>StartInterval</key><integer>{seconds}</integer>
-  <key>StandardOutPath</key><string>{logs}/rescan.log</string>
-  <key>StandardErrorPath</key><string>{logs}/rescan.err</string>
-</dict>
-</plist>
-""".format(
-        label=label,
-        python=python,
-        root=REPO_ROOT,
-        seconds=int(minutes) * 60,
-        logs=log_dir,
-    )
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(plist, encoding="utf-8")
-    subprocess.run(["launchctl", "unload", str(target)], capture_output=True)
-    subprocess.run(["launchctl", "load", str(target)], capture_output=True)
-    return target
-
-
-def cmd_google_auth(args: argparse.Namespace) -> int:
-    """Connect Google Drive using the device flow. No local server, no port."""
-    from . import gdrive
-
-    client_id = (args.client_id or os.environ.get("CANVAS_BRIEF_GOOGLE_CLIENT_ID") or "").strip()
-    client_secret = (
-        args.client_secret or os.environ.get("CANVAS_BRIEF_GOOGLE_CLIENT_SECRET") or ""
-    ).strip()
-    if not client_id or not client_secret:
-        print("Need an OAuth client id and secret from a Google Cloud project.")
-        print("See README -> 'Reading Google Docs'. Then either pass them:")
-        print("  canvas-brief google-auth --client-id ID --client-secret SECRET")
-        print("or set CANVAS_BRIEF_GOOGLE_CLIENT_ID / CANVAS_BRIEF_GOOGLE_CLIENT_SECRET.")
-        return 2
-
-    try:
-        device = gdrive.request_device_code(client_id)
-    except gdrive.GoogleError as exc:
-        print("Could not start Google sign-in: {}".format(exc))
-        return 1
-
-    url = device.get("verification_url") or device.get("verification_uri") or "https://google.com/device"
-    code = device.get("user_code") or ""
-    print()
-    print("  1. Open:  {}".format(url))
-    print("  2. Enter: {}".format(code))
-    print()
-    print("Waiting for you to approve...")
-
-    try:
-        payload = gdrive.poll_for_token(
-            client_id,
-            client_secret,
-            device["device_code"],
-            interval=int(device.get("interval") or 5),
-            expires_in=int(device.get("expires_in") or 1800),
-            on_notice=lambda message: print(message),
-        )
-    except gdrive.GoogleError as exc:
-        print("Sign-in failed: {}".format(exc))
-        return 1
-
-    refresh = payload.get("refresh_token")
-    if not refresh:
-        print("Google did not return a refresh token. Try again and approve fresh access.")
-        return 1
-
-    gdrive.save_credentials(
-        {"client_id": client_id, "client_secret": client_secret, "refresh_token": refresh}
-    )
-    print("Connected. Credentials are in your Keychain (service '{}').".format(
-        gdrive.GOOGLE_KEYCHAIN_SERVICE
-    ))
-
-    cfg = config.load()
-    if not cfg.get("google_enabled"):
-        cfg["google_enabled"] = True
-        config.save(cfg)
-        print("Google export enabled for future syncs.")
-    return 0
-
-
-def cmd_google_sync(args: argparse.Namespace) -> int:
-    from . import gdrive
-
-    conn = store.connect()
-    store.init(conn)
-    try:
-        result = gdrive.sync(conn, config.load(), progress=print, max_files=args.limit or None)
-    except gdrive.GoogleError as exc:
-        print("google sync failed: {}".format(exc))
-        return 1
-    finally:
-        conn.close()
-
-    print(
-        "google: {} documents | {} exported | {} unchanged".format(
-            result["total"], result["exported"], result["unchanged"]
-        )
-    )
-    for message in result["failed"][:10]:
-        print("  ! {}".format(message))
-    return 0
-
-
-def cmd_google_forget(args: argparse.Namespace) -> int:
-    from . import gdrive
-
-    conn = store.connect()
-    store.init(conn)
-    try:
-        removed = gdrive.forget(conn)
-    finally:
-        conn.close()
-    cfg = config.load()
-    cfg["google_enabled"] = False
-    config.save(cfg)
-    print("removed {} exported document(s); credentials deleted from Keychain".format(removed))
+    print("wrote {} sessions to {}".format(result["count"], result["path"]))
     return 0
 
 
 def cmd_schedule(args: argparse.Namespace) -> int:
     cfg = config.load()
-    base_label = launch_label(cfg)
-    plist_name = base_label + ".plist"
-    target = Path.home() / "Library" / "LaunchAgents" / plist_name
-    docs_target = Path.home() / "Library" / "LaunchAgents" / (base_label + ".docs.plist")
-
     if args.remove:
-        for path in (target, docs_target):
-            if path.exists():
-                subprocess.run(["launchctl", "unload", str(path)], capture_output=True)
-                path.unlink()
-                print("removed {}".format(path))
+        for path in schedule.remove(cfg):
+            print("removed {}".format(path))
         return 0
-
-    hour = int(args.hour)
-    minute = int(args.minute)
-    # The scheduled job imports only the standard library (no pywebview), so
-    # prefer a system interpreter: if it points at the app's virtualenv, the job
-    # dies the day that venv is rebuilt or moved. The app itself can still use
-    # the venv.
-    python = sys.executable or "/usr/bin/python3"
-    if ".venv" in python:
-        for candidate in (
-            "/Library/Developer/CommandLineTools/usr/bin/python3",
-            "/usr/local/bin/python3",
-            "/opt/homebrew/bin/python3",
-        ):
-            if Path(candidate).exists():
-                python = candidate
-                break
-    log_dir = config.home() / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-
-    plist = """<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>{label}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{python}</string>
-    <string>-m</string>
-    <string>canvas_brief</string>
-    <string>daily</string>
-  </array>
-  <key>WorkingDirectory</key><string>{root}</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PYTHONPATH</key><string>{root}</string>
-  </dict>
-  <key>StartCalendarInterval</key>
-  <dict>
-    <key>Hour</key><integer>{hour}</integer>
-    <key>Minute</key><integer>{minute}</integer>
-  </dict>
-  <key>StandardOutPath</key><string>{logs}/sync.log</string>
-  <key>StandardErrorPath</key><string>{logs}/sync.err</string>
-</dict>
-</plist>
-""".format(
-        label=base_label,
-        python=python,
-        root=REPO_ROOT,
-        hour=hour,
-        minute=minute,
-        logs=log_dir,
-    )
-
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(plist, encoding="utf-8")
-    subprocess.run(["launchctl", "unload", str(target)], capture_output=True)
-    result = subprocess.run(["launchctl", "load", str(target)], capture_output=True, text=True)
-    if result.returncode != 0:
-        print("launchctl load failed: {}".format(result.stderr.strip()))
+    for key, value in (
+        ("schedule_hour", args.hour),
+        ("schedule_minute", args.minute),
+        ("docs_rescan_minutes", args.docs_every),
+    ):
+        if value is not None:
+            cfg[key] = value
+    if not (0 <= cfg["schedule_hour"] <= 23 and 0 <= cfg["schedule_minute"] <= 59):
+        print("The time must be between 0:00 and 23:59.", file=sys.stderr)
         return 1
-    print("scheduled daily at {:02d}:{:02d} -> {}".format(hour, minute, target))
-
-    every = int(getattr(args, "docs_every", 0) or 0)
-    if every > 0:
-        docs_path = _write_docs_plist(every, python, log_dir, base_label)
-        print("rescanning documents every {} min -> {}".format(every, docs_path))
-    else:
-        if docs_target.exists():
-            subprocess.run(["launchctl", "unload", str(docs_target)], capture_output=True)
-            docs_target.unlink()
-            print("removed document rescan job")
+    config.save(cfg)
+    try:
+        path = schedule.install(cfg)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    print(
+        "syncs daily at {:02d}:{:02d} ({})".format(
+            cfg["schedule_hour"], cfg["schedule_minute"], path
+        )
+    )
     return 0
 
 
@@ -613,29 +295,33 @@ def cmd_schedule(args: argparse.Namespace) -> int:
 
 def cmd_config(args: argparse.Namespace) -> int:
     cfg = config.load()
-
-    if args.show or (not args.base_url and not args.docs_dir and not args.clear_docs):
-        print(json.dumps({k: v for k, v in cfg.items() if not k.startswith("_")}, indent=2))
-        return 0
-
     if args.base_url:
-        cfg["canvas_base_url"] = config.normalize_base_url(args.base_url)
-        print("canvas_base_url = {}".format(cfg["canvas_base_url"]))
-
-    if args.docs_dir:
-        existing = list(cfg.get("docs_dirs") or [])
-        for directory in args.docs_dir:
-            resolved = str(Path(directory).expanduser().resolve())
-            if resolved not in existing:
-                existing.append(resolved)
-                print("docs_dirs += {}".format(resolved))
-        cfg["docs_dirs"] = existing
-
+        base = config.normalize_base_url(args.base_url)
+        if not base:
+            print("That is not a Canvas address. Example: school.instructure.com", file=sys.stderr)
+            return 1
+        with _database() as conn:
+            views.set_address(conn, cfg, base)
+    if args.token:
+        try:
+            config.save_token(getpass.getpass("Canvas token (not shown): ").strip())
+        except (OSError, ValueError) as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        cfg["token_expires_on"] = None
+        config.save(cfg)
     if args.clear_docs:
         cfg["docs_dirs"] = []
-        print("docs_dirs cleared")
-
-    config.save(cfg)
+    for folder in args.docs_dir or []:
+        path = Path(folder).expanduser().resolve()
+        if not path.is_dir():
+            print("No such folder: {}".format(path), file=sys.stderr)
+            return 1
+        if str(path) not in cfg["docs_dirs"]:
+            cfg["docs_dirs"] = cfg["docs_dirs"] + [str(path)]
+    if args.docs_dir or args.clear_docs:
+        config.save(cfg)
+    print(json.dumps({k: v for k, v in cfg.items() if not k.startswith("_")}, indent=2))
     return 0
 
 
@@ -647,9 +333,10 @@ def build_parser() -> argparse.ArgumentParser:
         prog="canvas-brief",
         description="Local-first daily study briefing from Canvas + your own files.",
     )
+    parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command")
 
-    doctor = sub.add_parser("doctor", help="check token, URL, network and permissions")
+    doctor = sub.add_parser("doctor", help="check the address, token and folders")
     doctor.set_defaults(func=cmd_doctor)
 
     sync = sub.add_parser("sync", help="pull Canvas data and scan documents")
@@ -667,18 +354,17 @@ def build_parser() -> argparse.ArgumentParser:
     brief.add_argument("--output", help="write somewhere other than the default path")
     brief.set_defaults(func=cmd_brief)
 
-    schedule = sub.add_parser("schedule", help="install the daily launchd job")
-    schedule.add_argument("--hour", type=int, default=7)
-    schedule.add_argument("--minute", type=int, default=30)
-    schedule.add_argument(
+    sched = sub.add_parser("schedule", help="sync every day in the background")
+    sched.add_argument("--hour", type=int)
+    sched.add_argument("--minute", type=int)
+    sched.add_argument(
         "--docs-every",
         type=int,
-        default=0,
         metavar="MINUTES",
         help="also rescan document folders every N minutes (0 disables)",
     )
-    schedule.add_argument("--remove", action="store_true")
-    schedule.set_defaults(func=cmd_schedule)
+    sched.add_argument("--remove", action="store_true")
+    sched.set_defaults(func=cmd_schedule)
 
     rescan = sub.add_parser("rescan", help="rescan local document folders only (no Canvas)")
     rescan.add_argument("--verbose", action="store_true")
@@ -691,7 +377,8 @@ def build_parser() -> argparse.ArgumentParser:
     find.set_defaults(func=cmd_find)
 
     export_ics = sub.add_parser(
-        "export-ics", help="write suggested work sessions to an .ics file (nothing is added to a calendar)"
+        "export-ics",
+        help="write suggested work sessions to an .ics file (nothing is added to a calendar)",
     )
     export_ics.add_argument("--open", action="store_true", help="also hand the file to the system")
     export_ics.set_defaults(func=cmd_export_ics)
@@ -705,24 +392,9 @@ def build_parser() -> argparse.ArgumentParser:
     ingest.add_argument("--verbose", action="store_true")
     ingest.set_defaults(func=cmd_ingest)
 
-    google_auth = sub.add_parser(
-        "google-auth", help="connect Google Drive (exports Docs to text, read-only)"
-    )
-    google_auth.add_argument("--client-id")
-    google_auth.add_argument("--client-secret")
-    google_auth.set_defaults(func=cmd_google_auth)
-
-    google_sync = sub.add_parser("google-sync", help="export Google Docs/Sheets/Slides now")
-    google_sync.add_argument("--limit", type=int, default=0)
-    google_sync.set_defaults(func=cmd_google_sync)
-
-    google_forget = sub.add_parser(
-        "google-forget", help="delete exported Google documents and credentials"
-    )
-    google_forget.set_defaults(func=cmd_google_forget)
-
     conf = sub.add_parser("config", help="view or change configuration")
     conf.add_argument("--base-url", help="e.g. school.instructure.com")
+    conf.add_argument("--token", action="store_true", help="paste a new token into the Keychain")
     conf.add_argument("--docs-dir", action="append", help="folder of course documents (repeatable)")
     conf.add_argument("--clear-docs", action="store_true")
     conf.add_argument("--show", action="store_true")

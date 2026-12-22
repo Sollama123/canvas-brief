@@ -59,10 +59,18 @@ class MatchTests(unittest.TestCase):
 
     def test_word_boundary(self):
         # 'art' must not match inside 'start'.
-        self.assertFalse(docmatch._has("art", "start of the club"))
-        self.assertTrue(docmatch._has("art", "the art club"))
+        docs = [{"path": "/a.txt", "title": "Restart plan", "excerpt": "start"}]
+        self.assertEqual(docmatch.search(docs, "art plan"), [])
         # Two body words are not enough on their own.
         self.assertEqual(docmatch.match(DOCS, "art club", limit=3), [])
+
+    def test_a_different_step_is_not_offered(self):
+        docs = [{"path": "/a.docx", "title": "Step 5 artist statement", "excerpt": ""}]
+        self.assertEqual(len(docmatch.match(docs, "Step 5: Artist Statement")), 1)
+        self.assertLess(
+            docmatch.match(docs, "Step 6: Artist Statement")[0]["score"],
+            docmatch.match(docs, "Step 5: Artist Statement")[0]["score"],
+        )
 
     def test_snippet_is_trimmed(self):
         found = docmatch.match(DOCS, "gold rush", limit=1)
@@ -85,15 +93,16 @@ class SearchTests(unittest.TestCase):
         found = docmatch.search(DOCS, "density")
         self.assertEqual([item["title"] for item in found], ["Science Lab Report Draft"])
 
+    def test_last_word_matches_while_it_is_being_typed(self):
+        self.assertEqual(len(docmatch.search(DOCS, "gold ru")), 2)
+        self.assertEqual(docmatch.search(DOCS, "gol rush"), [])
+
+    def test_snippet_keeps_its_capitals(self):
+        self.assertIn("California", docmatch.search(DOCS, "research notes")[0]["snippet"])
+
     def test_kind_labels(self):
         found = docmatch.search(DOCS, "history presentation")
         self.assertEqual(found[0]["kind"], "slides")
-
-    def test_count_indexed(self):
-        counts = docmatch.count_indexed(DOCS)
-        self.assertEqual(counts["doc"], 2)
-        self.assertEqual(counts["slides"], 1)
-        self.assertEqual(counts["pdf"], 1)
 
 
 class UnicodeTests(unittest.TestCase):
@@ -117,6 +126,13 @@ class UnicodeTests(unittest.TestCase):
         found = docmatch.match(docs, "Día de acción de gracias")
         self.assertTrue(found)
         self.assertEqual(found[0]["score"], 12)
+
+    def test_accents_as_macos_stores_them_in_file_names(self):
+        import unicodedata
+
+        name = unicodedata.normalize("NFD", "Día de acción de gracias")
+        docs = [{"path": "/x/" + name, "title": name, "excerpt": ""}]
+        self.assertEqual(len(docmatch.match(docs, "Día de acción de gracias")), 1)
 
     def test_wrong_accent_is_a_different_word(self):
         # "accion" and "acción" are different tokens; matching must not conflate

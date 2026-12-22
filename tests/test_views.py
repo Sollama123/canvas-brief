@@ -1,199 +1,344 @@
-"""Tests for the desktop app's view models. No network, no GUI."""
+"""Tests for the briefing and the app's view models. No network, no GUI."""
 
 from __future__ import annotations
 
+import json
 import os
+import time as clock
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from unittest import mock
 
-from canvas_brief import config, store, syncer, views
+from canvas_brief import briefing, config, store, syncer, views
+from canvas_brief.priority import parse_when
+from tests.support import TOKEN, CanvasTestCase, HomeTestCase, counts, flaky, iso
 
 
-class ViewTestCase(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = TemporaryDirectory()
-        self._old_home = os.environ.get("CANVAS_BRIEF_HOME")
-        os.environ["CANVAS_BRIEF_HOME"] = self._tmp.name
-        self.conn = store.connect()
-        store.init(self.conn)
-        self.cfg = config.load()
-        self.cfg["canvas_base_url"] = "https://school.instructure.com"
+class TestGroups(HomeTestCase):
+    """Where each piece of work ends up on the first screen."""
 
-    def tearDown(self) -> None:
-        self.conn.close()
-        if self._old_home is None:
-            os.environ.pop("CANVAS_BRIEF_HOME", None)
-        else:
-            os.environ["CANVAS_BRIEF_HOME"] = self._old_home
-        self._tmp.cleanup()
+    # Noon, so "in a few hours" is still today wherever the tests run.
+    now = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
 
-    def add_course(self, course_id: int, name: str, score=None) -> None:
-        store.upsert_courses(
+    def place(self, due, **kwargs):
+        """The group and note one assignment gets, ``due`` being relative to noon."""
+        shift = self.now - datetime.now(timezone.utc)
+        kwargs = {k: v + shift if k == "lock" else v for k, v in kwargs.items()}
+        self.add_assignment(1, 1, "Work", None if due is None else due + shift, **kwargs)
+        groups = briefing.assemble(self.conn, self.cfg, self.now)["groups"]
+        return next(((name, items[0]["note"]) for name, items in groups.items() if items), None)
+
+    def test_by_date(self):
+        for due, group in (
+            (timedelta(hours=5), "today"),
+            (timedelta(hours=20), "tomorrow"),
+            (timedelta(days=5), "week"),
+            (timedelta(days=30), "later"),
+            (None, "undated"),
+        ):
+            self.assertEqual(self.place(due), (group, ""))
+
+    def test_missing_work_is_late(self):
+        self.assertEqual(self.place(-timedelta(days=2), missing=True)[0], "late")
+
+    def test_work_past_its_closing_date_is_not_offered_as_doable(self):
+        group, note = self.place(-timedelta(days=2), missing=True, lock=-timedelta(days=1))
+        self.assertEqual(group, "check")
+        self.assertIn("Closed", note)
+
+    def test_old_missing_work_is_still_listed(self):
+        self.assertEqual(self.place(-timedelta(days=60), missing=True)[0], "check")
+
+    def test_past_due_without_a_flag_is_unclear_and_then_forgotten(self):
+        self.assertEqual(self.place(-timedelta(days=2))[0], "check")
+        self.assertIsNone(self.place(-timedelta(days=60)))
+
+    def test_done_and_hidden_can_be_found_again(self):
+        store.set_action(self.conn, "1", "done")
+        self.assertEqual(self.place(timedelta(hours=5)), ("away", "You marked it done"))
+        views.set_action(self.conn, "1", "clear")
+        self.assertEqual(self.place(timedelta(hours=5))[0], "today")
+
+    def test_everything_open_lands_somewhere(self):
+        for i, days in enumerate((-60, -20, -1, 0.1, 1, 3, 9, 200)):
+            self.add_assignment(i, 1, "Work", timedelta(days=days), missing=days < 0)
+        groups = briefing.assemble(self.conn, self.cfg)["groups"]
+        self.assertEqual(sum(len(items) for items in groups.values()), 8)
+
+
+class TestFocus(HomeTestCase):
+    def focus(self):
+        return (briefing.assemble(self.conn, self.cfg)["focus"] or {}).get("title")
+
+    def test_tonights_exam_comes_before_an_old_worksheet(self):
+        self.add_assignment(1, 1, "Unit exam", timedelta(hours=3), 100)
+        self.add_assignment(2, 1, "Worksheet", timedelta(days=-9), 10, missing=True)
+        self.assertEqual(self.focus(), "Unit exam")
+
+    def test_late_work_comes_before_next_week(self):
+        self.add_assignment(1, 1, "Lab report", timedelta(days=-1), 20, missing=True)
+        self.add_assignment(2, 1, "Reading", timedelta(days=6), 20)
+        self.assertEqual(self.focus(), "Lab report")
+
+    def test_unclear_done_and_undated_work_is_never_suggested(self):
+        self.add_assignment(1, 1, "In class", timedelta(days=-1), 10)
+        self.add_assignment(2, 1, "Someday", None, 10)
+        self.add_assignment(3, 1, "Marked done", timedelta(hours=3), 10)
+        store.set_action(self.conn, "3", "done")
+        self.assertIsNone(self.focus())
+
+    def test_headline_counts_what_is_shown(self):
+        self.add_course(1, "Biology")
+        self.assertEqual(
+            briefing.assemble(self.conn, self.cfg)["headline"], "Nothing due in the next week"
+        )
+        self.add_assignment(1, 1, "Late", timedelta(days=-1), missing=True)
+        self.add_assignment(2, 1, "Soon", timedelta(days=5))
+        data = briefing.assemble(self.conn, self.cfg)
+        self.assertEqual(data["headline"], "1 thing late")
+        self.assertEqual(data["detail"], "Nothing due today, 1 due this week")
+
+
+class TestToday(HomeTestCase):
+    def test_a_new_install_asks_to_be_connected(self):
+        self.cfg["canvas_base_url"] = ""
+        self.assertFalse(views.today(self.conn, self.cfg)["connected"])
+
+    def test_the_keychain_is_left_alone_once_synced(self):
+        store.set_meta(self.conn, "last_sync", iso(timedelta()))
+        with mock.patch("canvas_brief.config.get_token") as asked:
+            self.assertTrue(views.today(self.conn, self.cfg)["connected"])
+        asked.assert_not_called()
+
+    def test_it_can_cross_the_bridge(self):
+        self.add_course(1, "Physics", 61.0)
+        self.add_assignment(1, 1, "Lab", timedelta(hours=1), 10)
+        json.dumps(views.today(self.conn, self.cfg))
+
+    def test_planner_links_lead_to_canvas(self):
+        store.replace_planner(
             self.conn,
             [
                 {
-                    "id": course_id,
-                    "name": name,
-                    "enrollments": (
-                        [{"computed_current_score": score}] if score is not None else []
-                    ),
+                    "plannable_type": "planner_note",
+                    "plannable_id": 4,
+                    "plannable": {"title": "Print photos"},
+                    "plannable_date": iso(timedelta(days=2)),
+                    "html_url": "/planner/4",
                 }
             ],
         )
+        item = views.today(self.conn, self.cfg)["groups"]["week"][0]
+        self.assertEqual(item["url"], "https://school.instructure.com/planner/4")
+        self.assertEqual(item["id"], "planner_note:4")
 
-    def add_assignment(
-        self,
-        assignment_id: str,
-        course_id: int,
-        name: str,
-        due_delta: timedelta,
-        points=None,
-        score=None,
-        missing=False,
-        submitted=False,
-    ) -> None:
-        due = (datetime.now(timezone.utc) + due_delta).strftime("%Y-%m-%dT%H:%M:%SZ")
-        self.conn.execute(
-            """
-            INSERT INTO assignments (id, course_id, name, due_at, points_possible,
-                assignment_group_id, html_url, submission_types, has_submitted,
-                missing, graded, score, updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """,
-            (
-                assignment_id,
-                str(course_id),
-                name,
-                due,
-                points,
-                "1",
-                "https://school.instructure.com/courses/{}/assignments/{}".format(
-                    course_id, assignment_id
-                ),
-                '["online_text_entry"]',
-                1 if submitted else 0,
-                1 if missing else 0,
-                1 if score is not None else 0,
-                score,
-                0,
-            ),
+    def test_files_are_attached_and_follow_the_index(self):
+        self.add_assignment(1, 1, "Pendulum Beats Lab", timedelta(hours=1), 20)
+
+        def files():
+            return [f["title"] for f in views.today(self.conn, self.cfg)["focus"]["files"]]
+
+        self.assertEqual(files(), [])
+        store.upsert_docs(
+            self.conn,
+            [
+                {"path": "/x/a.docx", "title": "Pendulum Beats Lab Report", "excerpt": "beats"},
+                {"path": "/x/b.docx", "title": "Ancient Rome Essay", "excerpt": "aqueducts"},
+            ],
         )
-        self.conn.commit()
+        self.assertEqual(files(), ["Pendulum Beats Lab Report"])
 
 
-class TestGradeEstimates(ViewTestCase):
-    def test_estimates_percentage_when_canvas_gives_none(self):
-        self.add_course(1, "Rsp To Lit H - Birkett", score=None)
-        self.add_assignment("a1", 1, "Essay", timedelta(days=-5), points=100, score=92)
-        self.add_assignment("a2", 1, "Quiz", timedelta(days=-3), points=50, score=48)
-        self.add_assignment("a3", 1, "Ungraded", timedelta(days=2), points=100)
+class TestCourses(HomeTestCase):
+    def test_grade_is_worked_out_when_canvas_gives_none(self):
+        self.add_course(1, "Literature")
+        done = {"submitted_at": iso(timedelta(days=-3))}
+        self.add_assignment(1, 1, "Essay", timedelta(days=-5), 100, score=92, **done)
+        self.add_assignment(2, 1, "Quiz", timedelta(days=-3), 50, score=48, **done)
+        self.add_assignment(3, 1, "Excused", timedelta(days=-3), 50, score=0, excused=True)
+        self.add_assignment(4, 1, "Ungraded", timedelta(days=2), 100)
+        row = views.courses(self.conn, self.cfg)["courses"][0]
+        self.assertTrue(row["estimated"])
+        self.assertEqual((row["score"], row["graded"], row["open"]), (93.3, 2, 1))
 
-        dashboard = views.dashboard(self.conn, self.cfg)
-        course = dashboard["courses"][0]
+    def test_published_score_wins(self):
+        self.add_course(1, "Physics", 88.0)
+        self.add_assignment(1, 1, "Lab", timedelta(days=-2), 100, score=50)
+        row = views.courses(self.conn, self.cfg)["courses"][0]
+        self.assertEqual((row["score"], row["estimated"]), (88.0, False))
 
-        self.assertTrue(course["estimated"])
-        self.assertAlmostEqual(course["score"], round(100 * 140 / 150, 1), places=1)
-        self.assertEqual(course["graded"], 2)
-
-    def test_published_score_is_preferred_over_estimate(self):
-        self.add_course(1, "Physics", score=88.0)
-        self.add_assignment("a1", 1, "Lab", timedelta(days=-2), points=100, score=50)
-
-        dashboard = views.dashboard(self.conn, self.cfg)
-        self.assertFalse(dashboard["courses"][0]["estimated"])
-        self.assertEqual(dashboard["courses"][0]["score"], 88.0)
-
-    def test_zero_point_assignments_do_not_break_estimate(self):
-        self.add_course(1, "Music", score=None)
-        self.add_assignment("a1", 1, "Participation", timedelta(days=-1), points=0, score=None)
-        estimates = store.grade_estimates(self.conn)
-        self.assertNotIn("1", estimates)
+    def test_zero_point_work_does_not_break_the_estimate(self):
+        self.add_course(1, "Music")
+        self.add_assignment(1, 1, "Participation", timedelta(days=-1), 0, score=0)
+        self.assertIsNone(views.courses(self.conn, self.cfg)["courses"][0]["score"])
 
 
-class TestRecommendations(ViewTestCase):
-    def test_missing_work_is_recommended(self):
-        self.add_course(1, "Biology", score=70)
-        self.add_assignment("a1", 1, "Lab report", timedelta(days=-1), points=60, missing=True)
-        recs = views.recommend(self.conn, self.cfg)
-        self.assertTrue(any("Lab report" == item["title"] for item in recs))
+class TestSearch(HomeTestCase):
+    def test_work_and_files_from_one_box(self):
+        self.add_course(1, "History")
+        self.add_assignment(1, 1, "Gold Rush essay", timedelta(days=1))
+        store.upsert_docs(
+            self.conn, [{"path": "/x/n.docx", "title": "Gold Rush Notes", "excerpt": "mining"}]
+        )
+        found = views.search(self.conn, self.cfg, "gold rus")
+        self.assertEqual([item["title"] for item in found["work"]], ["Gold Rush essay"])
+        self.assertEqual([item["title"] for item in found["files"]], ["Gold Rush Notes"])
+        self.assertEqual(len(views.search(self.conn, self.cfg, "history")["work"]), 1)
 
-    def test_ambiguous_past_due_is_not_recommended(self):
-        self.add_course(1, "History", score=90)
-        # Past due, no missing flag, not graded: probably collected in class.
-        self.add_assignment("a1", 1, "Reading check", timedelta(days=-3), points=10)
-        recs = views.recommend(self.conn, self.cfg)
-        self.assertEqual(recs, [])
+    def test_nothing_typed_finds_nothing(self):
+        self.add_assignment(1, 1, "Essay", timedelta(days=1))
+        found = views.search(self.conn, self.cfg, " ")
+        self.assertEqual((found["work"], found["files"]), ([], []))
 
-    def test_done_and_hidden_are_excluded(self):
-        self.add_course(1, "Math", score=80)
-        self.add_assignment("a1", 1, "Problem set", timedelta(hours=6), points=20)
-        self.add_assignment("a2", 1, "Another", timedelta(hours=8), points=20)
-        store.set_action(self.conn, "a1", "done")
-        store.set_action(self.conn, "a2", "hidden")
-        self.assertEqual(views.recommend(self.conn, self.cfg), [])
-
-    def test_submitted_work_is_excluded(self):
-        self.add_course(1, "Math", score=80)
-        self.add_assignment("a1", 1, "Done already", timedelta(hours=5), points=20, submitted=True)
-        self.assertEqual(views.recommend(self.conn, self.cfg), [])
+    def test_reveal_refuses_paths_that_were_never_indexed(self):
+        self.assertIn("index", views.reveal_doc(self.conn, "/etc/passwd")["error"])
 
 
-class TestSessions(ViewTestCase):
+class TestSessions(HomeTestCase):
+    def sessions(self):
+        return store.list_sessions(self.conn)
+
+    def suggest(self):
+        return views.suggest_sessions(self.conn, self.cfg)
+
+    def test_sessions_are_before_the_deadline_and_do_not_overlap(self):
+        for i in range(3):
+            self.add_assignment(i, 1, "Lab", timedelta(days=4), 40)
+        self.assertEqual(self.suggest()["created"], 9)
+        spans = sorted((parse_when(s["start_at"]), parse_when(s["end_at"])) for s in self.sessions())
+        self.assertLess(spans[-1][1], datetime.now(timezone.utc) + timedelta(days=4))
+        for (_, end), (start, _) in zip(spans, spans[1:]):
+            self.assertLessEqual(end, start)
+
+    def test_late_work_gets_time_too(self):
+        self.add_assignment(1, 1, "Lab", timedelta(days=-2), missing=True)
+        self.assertEqual(self.suggest()["created"], 1)
+
+    def test_a_dismissed_session_goes_does_not_return_and_can_be_undone(self):
+        self.add_assignment(1, 1, "Lab", timedelta(days=2), 40)
+        self.suggest()
+        gone = self.sessions()[0]["id"]
+        views.dismiss_session(self.conn, gone)
+        self.assertNotIn(gone, [s["id"] for s in self.sessions()])
+        self.assertEqual(self.suggest()["created"], 0)
+        views.restore_session(self.conn, gone)
+        self.assertIn(gone, [s["id"] for s in self.sessions()])
+
+    def test_finished_work_takes_its_sessions_off_the_week(self):
+        self.add_assignment(1, 1, "Lab", timedelta(days=2), 40)
+        self.suggest()
+        self.assertGreater(views.week(self.conn, self.cfg)["session_count"], 0)
+        store.set_action(self.conn, "1", "done")
+        self.assertEqual(views.week(self.conn, self.cfg)["session_count"], 0)
+        self.assertFalse(views.export_sessions(self.conn, self.cfg)["ok"])
+
+    def test_export_writes_a_calendar_file(self):
+        self.add_assignment(1, 1, "Lab", timedelta(days=2), 40)
+        self.suggest()
+        result = views.export_sessions(self.conn, self.cfg)
+        self.assertEqual(Path(result["path"]).read_text().count("BEGIN:VEVENT"), result["count"])
+
+    def test_moving_keeps_the_length(self):
+        self.add_assignment(1, 1, "Lab", timedelta(days=2), 40)
+        self.suggest()
+        views.move_session(self.conn, self.sessions()[0]["id"], "2030-01-02T17:00")
+        moved = self.sessions()[-1]
+        start, end = parse_when(moved["start_at"]), parse_when(moved["end_at"])
+        self.assertEqual(start.astimezone().strftime("%Y-%m-%d %H:%M"), "2030-01-02 17:00")
+        self.assertEqual(end - start, timedelta(minutes=views.SESSION_MINUTES))
+        self.assertFalse(views.move_session(self.conn, moved["id"], "soon")["ok"])
+
+
+@unittest.skipUnless(hasattr(clock, "tzset"), "needs tzset")
+class TestClockChange(HomeTestCase):
+    """New York leaves daylight time on 1 November 2026 and enters it on 14 March 2027."""
+
     def setUp(self) -> None:
         super().setUp()
-        self.add_course(1, "Chemistry", score=85)
+        patch = mock.patch.dict(os.environ, {"TZ": "America/New_York"})
+        patch.start()
+        clock.tzset()
+        self.addCleanup(clock.tzset)
+        self.addCleanup(patch.stop)
 
-    def test_sessions_land_before_the_deadline(self):
-        self.add_assignment("a1", 1, "Lab", timedelta(days=3), points=40)
-        result = views.suggest_sessions(self.conn, self.cfg)
-        self.assertGreater(result["created"], 0)
-
-        sessions = store.list_sessions(self.conn)
-        deadline = datetime.now(timezone.utc) + timedelta(days=3)
-        for session in sessions:
-            from canvas_brief.priority import parse_when
-
-            start = parse_when(session["start_at"])
-            end = parse_when(session["end_at"])
-            self.assertIsNotNone(start)
-            self.assertLess(start, deadline)
-            self.assertLess(start, end)
-
-    def test_sessions_do_not_overlap(self):
-        self.add_assignment("a1", 1, "Lab", timedelta(days=4), points=40)
-        self.add_assignment("a2", 1, "Essay", timedelta(days=4), points=40)
-        views.suggest_sessions(self.conn, self.cfg)
-
-        from canvas_brief.priority import parse_when
-
-        spans = sorted(
-            (parse_when(item["start_at"]), parse_when(item["end_at"]))
-            for item in store.list_sessions(self.conn)
+    def test_a_midnight_deadline_after_the_change_keeps_its_day(self):
+        # 11:59 pm Eastern Standard Time on the 5th. With October's offset it would be the 6th.
+        store.upsert_assignments(
+            self.conn, 1, [{"id": 1, "name": "Essay", "due_at": "2026-11-06T04:59:00Z"}]
         )
-        for previous, following in zip(spans, spans[1:]):
-            self.assertLessEqual(previous[1], following[0])
+        now = datetime(2026, 10, 31, 16, 0, tzinfo=timezone.utc)
+        item = briefing.assemble(self.conn, self.cfg, now)["groups"]["week"][0]
+        self.assertEqual(item["date"], "2026-11-05")
 
-    def test_dismissed_sessions_disappear(self):
-        self.add_assignment("a1", 1, "Lab", timedelta(days=2), points=40)
+    def test_sessions_stay_at_four_oclock(self):
+        now = datetime(2027, 3, 13, 15, 0, tzinfo=timezone.utc)
+        slots = views._plan_slots(now + timedelta(days=3), now, 3, [])
+        self.assertEqual([start.hour for start, _ in slots], [16, 16, 16])
+        self.assertEqual({str(start.utcoffset()) for start, _ in slots}, {"-1 day, 19:00:00", "-1 day, 20:00:00"})
+
+
+class TestWeek(HomeTestCase):
+    def test_moving_forward_and_back(self):
+        first = views.week(self.conn, self.cfg)
+        second = views.week(self.conn, self.cfg, first["next"])
+        self.assertLess(first["start"], second["start"])
+        self.assertEqual(views.week(self.conn, self.cfg, second["prev"])["start"], first["start"])
+
+    def test_weeks_start_on_monday_even_for_nonsense(self):
+        for start in (None, "not-a-date", "2026-12-24"):
+            result = views.week(self.conn, self.cfg, start)
+            self.assertEqual(date.fromisoformat(result["start"]).weekday(), 0)
+            self.assertEqual(len(result["days"]), 7)
+
+    def test_work_and_sessions_are_on_their_day(self):
+        self.add_assignment(1, 1, "Lab", timedelta(days=3), 40)
         views.suggest_sessions(self.conn, self.cfg)
-        session = store.list_sessions(self.conn)[0]
-        views.dismiss_session(self.conn, session["id"])
-        remaining = store.list_sessions(self.conn)
-        self.assertNotIn(session["id"], [item["id"] for item in remaining])
-
-    def test_move_reschedules_without_growing(self):
-        self.add_assignment("a1", 1, "Lab", timedelta(days=2), points=40)
-        views.suggest_sessions(self.conn, self.cfg)
-        session = store.list_sessions(self.conn)[0]
-        new_start = "2030-01-02T17:00:00+00:00"
-        views.move_session(self.conn, session["id"], new_start)
-        moved = [item for item in store.list_sessions(self.conn) if item["id"] == session["id"]][0]
-        self.assertTrue(moved["start_at"].startswith("2030-01-02T17:00"))
+        days = []
+        for start in (None, views.week(self.conn, self.cfg)["next"]):
+            days += views.week(self.conn, self.cfg, start)["days"]
+        due = (datetime.now().astimezone() + timedelta(days=3)).date().isoformat()
+        self.assertEqual([d["date"] for d in days if d["items"]], [due])
+        planned = len(store.list_sessions(self.conn))
+        self.assertGreater(planned, 0)
+        self.assertEqual(sum(len(d["sessions"]) for d in days), planned)
 
 
-class TestRescan(ViewTestCase):
+class TestConnect(CanvasTestCase):
+    def connect(self, url=None, token=TOKEN, **kwargs):
+        return views.connect(self.conn, self.cfg, url or self.canvas.url, token, **kwargs)
+
+    def setUp(self) -> None:
+        super().setUp()
+        patch = mock.patch("canvas_brief.config.save_token")
+        self.save = patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_checked_with_canvas_and_saved(self):
+        result = self.connect(expires="2027-01-10")
+        self.assertEqual(result, {"ok": True, "name": "Test Student"})
+        self.save.assert_called_once_with(TOKEN)
+        self.assertEqual(config.load()["canvas_base_url"], self.canvas.url)
+        self.assertEqual(config.load()["token_expires_on"], "2027-01-10")
+
+    def test_nothing_is_saved_when_canvas_says_no(self):
+        self.canvas.routes["/api/v1/users/self"] = flaky(9, 401, {"m": "Invalid access token."}, {})
+        self.assertEqual(self.connect()["field"], "token")
+        self.assertEqual(self.connect(token="too short")["field"], "token")
+        self.assertEqual(self.connect(url="school")["field"], "url")
+        self.save.assert_not_called()
+        self.assertEqual(config.load()["canvas_base_url"], "")
+
+    def test_a_new_token_keeps_the_data_and_a_new_school_does_not(self):
+        self.add_assignment(1, 1, "Lab", timedelta(days=1))
+        self.connect()  # same address
+        self.assertEqual(len(store.open_assignments(self.conn)), 1)
+        self.cfg["canvas_base_url"] = "https://old.instructure.com"
+        self.connect()
+        self.assertEqual(store.open_assignments(self.conn), [])
+
+
+class TestRescan(HomeTestCase):
     """The document rescan path: change detection, pruning, and Canvas isolation."""
 
     def setUp(self) -> None:
@@ -246,14 +391,7 @@ class TestRescan(ViewTestCase):
         victim.unlink()
         report = syncer.scan_documents(self.conn, self.cfg)
         self.assertEqual(len(report["removed"]), 1)
-        self.assertEqual(store.counts(self.conn)["docs"], 1)
-
-    def test_rescan_records_scan_meta(self):
-        self.write("syllabus.txt", "hi")
-        syncer.scan_documents(self.conn, self.cfg)
-        meta = store.get_meta(self.conn, "docs_scan")
-        self.assertIsNotNone(meta)
-        self.assertEqual(meta["scanned"], 1)
+        self.assertEqual(counts(self.conn)["docs"], 1)
 
     def test_extracted_text_survives_a_no_change_rescan(self):
         # The fast path returns excerpt '' for unchanged files; upsert must keep
@@ -303,7 +441,7 @@ class TestRescan(ViewTestCase):
         config.save(self.cfg)
 
         syncer.scan_documents(self.conn, self.cfg)
-        self.assertEqual(store.counts(self.conn)["docs"], 2)
+        self.assertEqual(counts(self.conn)["docs"], 2)
 
         (self.docs_dir / "doomed.txt").unlink()
 
@@ -341,7 +479,7 @@ class TestRescan(ViewTestCase):
         self.write("syllabus.txt", "Final exam 2026-12-15")
         self.write("hw.md", "Homework due 2026-12-09")
         syncer.scan_documents(self.conn, self.cfg)
-        self.assertEqual(store.counts(self.conn)["docs"], 2)
+        self.assertEqual(counts(self.conn)["docs"], 2)
 
         original = os.listdir
 
@@ -358,7 +496,7 @@ class TestRescan(ViewTestCase):
 
         self.assertTrue(report["errors"])
         self.assertEqual(report["removed"], [])
-        self.assertEqual(store.counts(self.conn)["docs"], 2)  # nothing lost
+        self.assertEqual(counts(self.conn)["docs"], 2)  # nothing lost
 
 
     def test_cloud_only_placeholder_is_reported_and_never_pruned(self):
@@ -370,7 +508,7 @@ class TestRescan(ViewTestCase):
 
         real = self.write("handout.pdf", "%PDF-1.4 fake syllabus content")
         syncer.scan_documents(self.conn, self.cfg)
-        self.assertEqual(store.counts(self.conn)["docs"], 1)
+        self.assertEqual(counts(self.conn)["docs"], 1)
 
         # Simulate eviction: replace the file with a dangling, target-less link.
         real.unlink()
@@ -380,7 +518,7 @@ class TestRescan(ViewTestCase):
         report = syncer.scan_documents(self.conn, self.cfg)
         self.assertEqual(len(report["cloud_only"]), 1)
         self.assertEqual(report["removed"], [])
-        self.assertEqual(store.counts(self.conn)["docs"], 1)  # still indexed
+        self.assertEqual(counts(self.conn)["docs"], 1)  # still indexed
 
     def test_cloud_placeholder_helper_is_false_for_real_files(self):
         from canvas_brief.drivescan import is_cloud_placeholder
@@ -390,133 +528,80 @@ class TestRescan(ViewTestCase):
         self.assertFalse(is_cloud_placeholder(self.docs_dir))  # directories
 
 
-class TestPrivacy(ViewTestCase):
-    def test_open_url_is_restricted_to_canvas(self):
-        self.assertTrue(
-            views.allowed_url("https://school.instructure.com/courses/1", self.cfg)
-        )
-        self.assertFalse(views.allowed_url("https://evil.example.com/steal", self.cfg))
-        self.assertFalse(views.allowed_url("file:///etc/passwd", self.cfg))
-        self.assertFalse(views.allowed_url("javascript:alert(1)", self.cfg))
-
-    def test_data_delete_clears_canvas_rows(self):
-        self.add_course(1, "Math", score=80)
-        self.add_assignment("a1", 1, "Quiz", timedelta(days=1), points=10)
-        views.delete_data(self.conn, self.cfg, "synced")
-        counts = store.counts(self.conn)
-        self.assertEqual(counts["assignments"], 0)
-        self.assertEqual(counts["courses"], 0)
-
-
-class TestDocumentAttachment(ViewTestCase):
-    def add_doc(self, path: str, title: str, excerpt: str) -> None:
-        store.upsert_docs(
-            self.conn,
-            [{"path": path, "title": title, "excerpt": excerpt, "mtime": 1.0, "size": 1}],
-        )
-
-    def test_recommendation_carries_the_matching_file(self):
-        self.add_course(1, "Physics")
-        self.add_assignment("a1", 1, "Pendulum Beats Lab", timedelta(days=1), points=20)
-        self.add_doc(
-            "/Users/x/School/GoogleDocs/Documents/Pendulum-Beats-Lab-Report.docx",
-            "Pendulum Beats Lab Report",
-            "beats per minute of the pendulum, measured three times",
-        )
-        recs = views.recommend(self.conn, self.cfg)
-        self.assertEqual(len(recs), 1)
-        titles = [f["title"] for f in recs[0]["files"]]
-        self.assertIn("Pendulum Beats Lab Report", titles)
-
-    def test_unrelated_document_is_not_attached(self):
-        self.add_course(1, "Physics")
-        self.add_assignment("a1", 1, "Pendulum Beats Lab", timedelta(days=1), points=20)
-        self.add_doc(
-            "/Users/x/School/GoogleDocs/Documents/Ancient-Rome-Essay.docx",
-            "Ancient Rome Essay",
-            "aqueducts, legions, and the senate of the republic",
-        )
-        recs = views.recommend(self.conn, self.cfg)
-        self.assertEqual(recs[0]["files"], [])
-
-    def test_dashboard_reports_the_library(self):
-        self.add_course(1, "Physics")
-        self.add_doc("/Users/x/School/a.docx", "A", "word word word")
-        self.add_doc("/Users/x/School/b.pptx", "B", "word word words")
-        data = views.dashboard(self.conn, self.cfg)
-        self.assertEqual(data["library"]["indexed"], 2)
-        self.assertEqual(data["library"]["kinds"], {"doc": 1, "slides": 1})
-
-    def test_search_is_all_words(self):
-        self.add_doc("/Users/x/School/gold-rush-notes.docx", "Gold Rush Notes", "mining camps")
-        self.add_doc("/Users/x/School/rome.docx", "Rome", "aqueducts")
-        hit = views.search_docs(self.conn, "gold mining")
-        self.assertEqual(len(hit["results"]), 1)
-        miss = views.search_docs(self.conn, "gold aqueducts")
-        self.assertEqual(miss["results"], [])
-
-    def test_reveal_refuses_unknown_paths(self):
-        result = views.reveal_doc(self.conn, "/etc/passwd")
-        self.assertFalse(result["ok"])
-        self.assertIn("index", result["error"].lower())
-
-
-class TestIngestViaView(ViewTestCase):
-    def test_ingest_copies_into_local_folder_and_scans(self):
-        from pathlib import Path
-
-        cloud = Path(self._tmp.name) / "cloud"
-        local = Path(self._tmp.name) / "local"
+class TestCloudCopy(HomeTestCase):
+    def test_new_files_are_copied_once_and_indexed(self):
+        cloud, local = Path(self.home) / "cloud", Path(self.home) / "local"
         (cloud / "Spanish").mkdir(parents=True)
         (cloud / "Spanish" / "Mi Picasso.docx").write_bytes(b"PK\x03\x04notreally")
-        self.cfg["ingest_from"] = [str(cloud)]
-        self.cfg["ingest_to"] = str(local)
-        self.cfg["docs_dirs"] = [str(local)]
-
-        result = views.ingest_documents(self.conn, self.cfg)
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["copied"], 1)
+        self.cfg.update(ingest_from=[str(cloud)], ingest_to=str(local), docs_dirs=[str(local)])
+        result = views.rescan_docs(self.conn, self.cfg)
+        self.assertEqual((result["copied"], result["scanned"]), (1, 1))
         self.assertTrue((local / "Spanish" / "Mi Picasso.docx").exists())
-        self.assertGreaterEqual(result["scanned"], 1)
+        self.assertEqual(views.rescan_docs(self.conn, self.cfg)["copied"], 0)
 
-        # Running again copies nothing new.
-        again = views.ingest_documents(self.conn, self.cfg)
-        self.assertEqual(again["copied"], 0)
+    def test_a_cloud_folder_that_is_away_is_mentioned(self):
+        self.cfg.update(ingest_from=["/nowhere/My Drive"], ingest_to=self.home + "/local")
+        self.assertIn("My Drive", views.copy_from_cloud(self.cfg)["problems"][0])
 
-    def test_ingest_without_configuration_is_a_noop(self):
-        self.cfg.pop("ingest_to", None)
-        self.cfg["ingest_from"] = []
-        result = views.ingest_documents(self.conn, self.cfg)
-        self.assertFalse(result["ok"])
-        self.assertTrue(result.get("skipped"))
+    def test_not_configured_is_quiet(self):
+        self.assertEqual(views.copy_from_cloud(self.cfg), {"copied": 0, "problems": []})
 
 
-class TestPlannerNavigation(ViewTestCase):
-    def test_next_week_advances(self):
-        # Regression: "next" used to return the current week's start, so the
-        # forward arrow did nothing.
-        first = views.planner(self.conn, self.cfg)
-        second = views.planner(self.conn, self.cfg, first["next"])
-        self.assertNotEqual(first["start"], second["start"])
-        self.assertLess(first["start"], second["start"])
+class TestPrivacy(HomeTestCase):
+    def test_only_canvas_links_are_opened(self):
+        for url, allowed in {
+            "https://school.instructure.com/courses/1": True,
+            "https://other.instructure.com/courses/1": True,
+            "https://evil.example.com/steal": False,
+            "https://school.instructure.com.evil.example/": False,
+            "https://school.instructure.com@evil.example/": False,
+            "https://user:pw@school.instructure.com/": False,
+            "http://school.instructure.com/": False,
+            "https://evilinstructure.com/": False,
+            "file:///etc/passwd": False,
+            "javascript:alert(1)": False,
+            "https://[": False,
+        }.items():
+            self.assertEqual(views.allowed_url(url, self.cfg), allowed, url)
 
-    def test_prev_then_next_is_identity(self):
-        first = views.planner(self.conn, self.cfg)
-        second = views.planner(self.conn, self.cfg, first["next"])
-        back = views.planner(self.conn, self.cfg, second["prev"])
-        self.assertEqual(back["start"], first["start"])
+    def fill(self):
+        self.add_course(1, "Math", 80)
+        self.add_assignment(1, 1, "Quiz", timedelta(days=1), 10)
+        store.set_action(self.conn, "1", "hidden")
+        views.suggest_sessions(self.conn, self.cfg)
+        store.upsert_docs(self.conn, [{"path": "/x/a.txt", "title": "a"}])
+        store.set_meta(self.conn, "last_sync", iso(timedelta()))
 
-    def test_start_is_a_monday(self):
-        from datetime import date
+    def test_deleting_canvas_data_keeps_what_the_student_did(self):
+        self.fill()
+        views.delete_data(self.conn, self.cfg, "synced")
+        left = counts(self.conn)
+        self.assertEqual((left["courses"], left["assignments"]), (0, 0))
+        self.assertEqual((left["actions"], left["docs"]), (1, 1))
+        self.assertIsNone(store.get_meta(self.conn, "last_sync"))
 
-        first = views.planner(self.conn, self.cfg)
-        self.assertEqual(date.fromisoformat(first["start"]).weekday(), 0)
+    def test_deleting_everything_leaves_nothing_and_the_app_running(self):
+        self.fill()
+        config.save(self.cfg)
+        (Path(self.home) / "canvas.db.corrupt-20260101-000000").write_bytes(b"x")
+        (Path(self.home) / "logs").mkdir()
+        with mock.patch("canvas_brief.schedule.remove") as unscheduled:
+            views.delete_data(self.conn, self.cfg, "all")
+        unscheduled.assert_called_once()
+        self.assertEqual(set(counts(self.conn).values()), {0})
+        left = {path.name for path in Path(self.home).iterdir()}
+        self.assertLessEqual(left, {"canvas.db", "canvas.db-wal", "canvas.db-shm"})
+        self.assertNotIn(b"Quiz", (Path(self.home) / "canvas.db").read_bytes())
+        self.add_course(2, "Still works")
 
-    def test_bad_week_start_falls_back(self):
-        result = views.planner(self.conn, self.cfg, "not-a-date")
-        from datetime import date
-
-        self.assertEqual(date.fromisoformat(result["start"]).weekday(), 0)
+    def test_removing_a_folder_forgets_only_its_files(self):
+        self.cfg["docs_dirs"] = ["/x", "/x/keep", "/xy"]
+        store.upsert_docs(
+            self.conn, [{"path": p} for p in ("/x/a.txt", "/x/keep/b.txt", "/xy/c.txt")]
+        )
+        views.remove_folder(self.conn, self.cfg, "/x")
+        left = [row["path"] for row in self.conn.execute("SELECT path FROM docs ORDER BY path")]
+        self.assertEqual(left, ["/x/keep/b.txt", "/xy/c.txt"])
 
 
 if __name__ == "__main__":

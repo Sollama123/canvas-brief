@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from canvas_brief import config, priority
+from canvas_brief import priority
 from canvas_brief.canvas import Canvas, CanvasError
 
 
@@ -27,26 +27,35 @@ class TestParsing(unittest.TestCase):
         self.assertIsNone(priority.parse_when(""))
         self.assertIsNone(priority.parse_when(None))
 
-    def test_normalize_base_url(self):
-        cases = {
-            "school.instructure.com": "https://school.instructure.com",
-            "https://school.instructure.com/": "https://school.instructure.com",
-            "https://school.instructure.com/courses/123": "https://school.instructure.com",
-        }
-        for raw, expected in cases.items():
-            self.assertEqual(config.normalize_base_url(raw), expected)
-
 
 class TestRanking(unittest.TestCase):
-    def test_overdue_beats_everything(self):
+    def score(self, hours, title="Lab", **extra):
         now = datetime.now(timezone.utc)
-        overdue = priority.score_item(
-            title="Late essay", kind="assignment", due=now - timedelta(days=2), now=now
-        )
-        future = priority.score_item(
-            title="Quiz", kind="quiz", due=now + timedelta(hours=5), now=now
-        )
-        self.assertGreater(overdue["score"], future["score"])
+        return priority.score_item(
+            title=title, kind="assignment", due=now + timedelta(hours=hours), now=now, **extra
+        )["score"]
+
+    def test_a_deadline_that_can_still_be_met_beats_one_that_is_gone(self):
+        self.assertGreater(self.score(5), self.score(-48))
+
+    def test_fresh_late_work_beats_next_weeks(self):
+        self.assertGreater(self.score(-48), self.score(5 * 24))
+
+    def test_late_work_sinks_as_it_ages(self):
+        self.assertGreater(self.score(-24), self.score(-5 * 24))
+        self.assertGreater(self.score(-5 * 24), self.score(-15 * 24))
+
+    def test_a_calendar_event_is_not_work(self):
+        self.assertEqual(priority.classify("calendar_event", "Exam review party"), "event")
+
+    def test_kinds_are_whole_words(self):
+        # "example" is not an exam and "Reposted" is not a discussion post.
+        self.assertEqual(priority.classify("assignment", "Example problems, reposted"), "assignment")
+
+    def test_spans_read_naturally(self):
+        cases = {0.01: "1 minute", 1: "1 hour", 30: "30 hours", 48: "2 days", 24 * 21: "3 weeks"}
+        for hours, text in cases.items():
+            self.assertEqual(priority.span(hours), text)
 
     def test_exam_outranks_discussion_same_deadline(self):
         now = datetime.now(timezone.utc)
@@ -55,15 +64,6 @@ class TestRanking(unittest.TestCase):
         post = priority.score_item(title="Week 5 discussion", kind="discussion", due=due, now=now)
         self.assertGreater(exam["score"], post["score"])
         self.assertEqual(exam["work_type"], "exam")
-
-    def test_missing_submission_gets_boost(self):
-        now = datetime.now(timezone.utc)
-        due = now + timedelta(days=4)
-        plain = priority.score_item(title="Lab 3", kind="assignment", due=due, now=now)
-        missing = priority.score_item(
-            title="Lab 3", kind="assignment", due=due, missing=True, now=now
-        )
-        self.assertGreater(missing["score"], plain["score"])
 
     def test_low_grade_adds_pressure(self):
         now = datetime.now(timezone.utc)
@@ -78,18 +78,13 @@ class TestRanking(unittest.TestCase):
 
 
 class TestDocuments(unittest.TestCase):
-    def test_plain_text_and_signals(self):
+    def test_plain_text(self):
         from canvas_brief import docs
 
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "syllabus.txt"
             path.write_text("Midterm 2 is on Nov 14. Final exam Dec 12. Chapter 4 readings.")
-            text = docs.extract_text(path)
-            self.assertIn("Midterm 2", text)
-            signals = priority.find_signals(text)
-            joined = " ".join(signals).lower()
-            self.assertIn("nov 14", joined)
-            self.assertIn("midterm", joined)
+            self.assertIn("Midterm 2", docs.extract_text(path))
 
     def test_docx_like_zip_is_handled_gracefully(self):
         from canvas_brief import docs
