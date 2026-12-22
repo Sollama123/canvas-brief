@@ -16,18 +16,14 @@ concurrency:
 
 jobs:
   python:
-    name: Canvas Brief (Python ${{ matrix.python }})
+    name: Canvas Brief
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ["3.9", "3.14"] # the one macOS ships, and the newest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python }}
+          python-version: "3.14" # the Mac job covers 3.9, the oldest supported
       - run: python -W error::ResourceWarning -m unittest discover -s tests -t .
 
   web:

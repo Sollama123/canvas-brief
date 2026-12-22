@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import time as clock
+import sys
 import unittest
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
@@ -502,6 +503,7 @@ class TestRescan(HomeTestCase):
         self.assertEqual(counts(self.conn)["docs"], 2)  # nothing lost
 
 
+    @unittest.skipUnless(sys.platform == "darwin", "only macOS allows a link with an empty target")
     def test_cloud_only_placeholder_is_reported_and_never_pruned(self):
         # Drive lists a not-yet-downloaded file as a zero-length link whose
         # os.readlink is '' and whose stat fails. It must be reported as
