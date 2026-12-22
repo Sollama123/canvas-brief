@@ -1,16 +1,26 @@
 from __future__ import annotations
 
 import os
-import time
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 
-from . import config, drivescan, store
+from . import config, drivescan, native, store
 from .canvas import Canvas, CanvasError
+
+# Canvas charges every open request against the student's quota before it starts,
+# so a handful at a time is quick without ever getting near the limit.
+PARALLEL_REQUESTS = 4
+
+TEACHING_ROLES = {"teacher", "ta", "designer"}
 
 
 class SyncError(Exception):
-    pass
+    """``token_rejected`` separates "make a new token" from "try again later"."""
+
+    def __init__(self, message: str, token_rejected: bool = False) -> None:
+        super().__init__(message)
+        self.token_rejected = token_rejected
 
 
 def scan_documents(
@@ -20,26 +30,21 @@ def scan_documents(
 ) -> Dict[str, Any]:
     """Rescan the configured folders and report what actually changed.
 
-    Unchanged files are re-hashed (cheap: sequential read) but their extracted
-    text is kept from the last run, so scanning a large folder repeatedly does
-    not re-parse every PDF. A file counts as changed only when its sha256 moves,
-    which ignores pure mtime churn from the sync client.
+    A file whose size and date match the last scan is not opened again. A file
+    counts as changed only when its sha256 moves, which ignores pure mtime churn
+    from the sync client.
 
     Returns lists, not counts, so the caller can show *which* files are new.
     """
     note = note or (lambda message: None)
     dirs = [d for d in (cfg.get("docs_dirs") or []) if d]
-    if not dirs:
-        return {"scanned": 0, "new": [], "changed": [], "removed": [], "dirs": []}
-
-    note("Scanning documents (read-only)...")
+    note("Looking through your folders")
+    links = index_drive_links(conn, dirs + list(cfg.get("ingest_from") or []))
     index = store.doc_index(conn)
     errors: List[str] = []
     cloud_only: List[str] = []
     roots_ok: List[str] = []
-    documents = drivescan.scan(
-        dirs, index, errors=errors, cloud_only=cloud_only, roots_ok=roots_ok
-    )
+    documents = drivescan.scan(dirs, index, errors=errors, cloud_only=cloud_only, roots_ok=roots_ok)
     seen = {doc["path"] for doc in documents}
 
     new_files = [doc["path"] for doc in documents if doc["path"] not in index]
@@ -64,31 +69,40 @@ def scan_documents(
     if cloud_only:
         note("Documents: {} file(s) not downloaded from Drive yet".format(len(cloud_only)))
 
-    report = {
+    return {
         "scanned": len(documents),
+        "links": links,
         "new": sorted(new_files),
         "changed": sorted(changed_files),
         "removed": sorted(removed),
         "cloud_only": sorted(cloud_only),
-        "dirs": dirs,
         "errors": errors,
     }
-    # Remember the outcome so Settings can show "last scan" without rescanning.
-    store.set_meta(
-        conn,
-        "docs_scan",
-        {
-            "at": time.time(),
-            "scanned": report["scanned"],
-            "new": len(report["new"]),
-            "changed": len(report["changed"]),
-            "removed": len(report["removed"]),
-            "cloud_only": len(cloud_only),
-            "errors": len(errors),
-            "error_detail": errors[:3],
-        },
-    )
-    return report
+
+
+def index_drive_links(conn: Any, roots: List[str]) -> int:
+    """Index Google Docs, Sheets and Slides in these folders as links to open.
+
+    Reads only the small pointer file each one leaves on disk. Links are dropped
+    only when every folder could be read and is not suddenly empty, which is
+    what a Drive that is still starting up looks like.
+    """
+    links = native.scan(roots)
+    if links and all(os.path.isdir(os.path.expanduser(root)) for root in roots):
+        store.replace_drive_links(conn, links)
+    else:
+        store.upsert_docs(conn, links)
+    return store.count_google_docs(conn)
+
+
+def _is_mine(course: Any) -> bool:
+    """A course this person takes, not one they teach or one that is closed to them."""
+    if not isinstance(course, dict) or course.get("id") is None:
+        return False
+    if course.get("access_restricted_by_date") or not course.get("name"):
+        return False
+    roles = {e.get("type") for e in course.get("enrollments") or [] if isinstance(e, dict)}
+    return not roles or not roles <= TEACHING_ROLES
 
 
 def run(
@@ -100,26 +114,16 @@ def run(
 ) -> Dict[str, Any]:
     """Pull Canvas data and scan local documents.
 
-    Shared by the CLI (`canvas-brief sync`), the launchd job (`daily`) and the
-    desktop app's Refresh button, so there is exactly one sync implementation.
+    Shared by the CLI (`canvas-brief sync`), the scheduled job (`daily`) and the
+    app, so there is exactly one sync implementation. Every Canvas call is a GET.
 
-    Every Canvas call is a GET. Nothing is written back to Canvas.
+    Each part is stored only once Canvas has answered it in full. A part that
+    fails keeps what the last sync stored and is named in ``problems``.
     """
-    base_url = cfg.get("canvas_base_url") or ""
-    token = config.get_token()
-
-    if not base_url:
-        raise SyncError("No Canvas URL configured. Set it in Settings.")
-    if not token:
-        raise SyncError("No Canvas token found in Keychain.")
-
     def note(message: str) -> None:
         if progress:
             progress(message)
-        if verbose:
-            print(message)
 
-    client = Canvas(base_url, token, verbose=verbose)
     now = datetime.now(timezone.utc)
     start = (now - timedelta(days=30)).date().isoformat()
     end = (now + timedelta(days=120)).date().isoformat()
@@ -129,99 +133,75 @@ def run(
     run_id = store.start_sync(conn)
 
     try:
-        note("Fetching courses...")
-        courses = client.courses()
-        counts["courses"] = store.upsert_courses(conn, courses)
+        client = Canvas(cfg.get("canvas_base_url") or "", config.get_token() or "", verbose=verbose)
+        note("Reading your courses")
+        courses = [course for course in client.courses() if _is_mine(course)]
+        if courses:
+            counts["courses"] = store.upsert_courses(conn, courses)
+            store.retire_courses(conn, [course["id"] for course in courses])
+        elif store.course_rows(conn):
+            problems.append("Canvas lists no current courses. Showing the ones from last time.")
+        names = {course["id"]: course["name"] for course in courses}
 
-        total = 0
-        for index, course in enumerate(courses, start=1):
-            course_id = course.get("id")
-            if course_id is None:
-                continue
-            note(
-                "Assignments {}/{}: {}".format(
-                    index, len(courses), str(course.get("name"))[:40]
-                )
-            )
-            try:
-                assignments = client.assignments(course_id)
-                total += store.upsert_assignments(conn, course_id, assignments)
-            except CanvasError as exc:
-                problems.append("assignments for {}: {}".format(course_id, exc))
-        counts["assignments"] = total
-
-        note("Fetching planner...")
-        try:
-            items = client.planner_items(start, end)
-            counts["planner"] = store.upsert_planner(conn, items)
-        except CanvasError as exc:
-            problems.append("planner: {}".format(exc))
-
-        note("Fetching to-do list...")
-        try:
-            counts["todo"] = store.upsert_planner(conn, client.todo())
-        except CanvasError as exc:
-            problems.append("todo: {}".format(exc))
-
-        # Canvas' own missing list is the authority on what you actually owe.
-        note("Checking missing work...")
-        try:
-            missing = client.missing_submissions()
-            store.clear_missing(conn)
-            counts["missing"] = store.mark_missing(
-                conn, [item.get("id") for item in missing if isinstance(item, dict)]
-            )
-        except CanvasError as exc:
-            problems.append("missing_submissions: {}".format(exc))
-
-        docs_dirs = cfg.get("docs_dirs") or []
-        if docs_dirs and not skip_docs:
-            report = scan_documents(conn, cfg, note)
-            counts["docs"] = report["scanned"]
-            counts["docs_new"] = len(report["new"])
-            counts["docs_changed"] = len(report["changed"])
-            counts["docs_removed"] = len(report["removed"])
-            # A folder that could not be read is a real problem: it means part
-            # of the library is invisible. Surface it instead of reporting a
-            # clean sync.
-            for detail in report.get("errors") or []:
-                problems.append("documents: {}".format(detail))
-
-        # Google Docs are not files, so they never appear in a folder scan. If
-        # the user connected Drive, export them here. Failures are recorded as
-        # problems rather than aborting the whole sync.
-        if cfg.get("google_enabled") and not skip_docs:
-            from . import gdrive
-
-            if gdrive.connected():
-                note("Exporting Google Docs, Sheets and Slides...")
+        missing: List[Any] = []
+        failed: Dict[str, List[str]] = {}  # reason -> what it hit
+        failed_courses = 0
+        counts["assignments"] = 0
+        with ThreadPoolExecutor(max_workers=PARALLEL_REQUESTS) as pool:
+            jobs: Dict[Future, Any] = {
+                pool.submit(client.assignments, course_id): course_id for course_id in names
+            }
+            jobs[pool.submit(client.planner_items, start, end)] = "planner"
+            jobs[pool.submit(client.missing_submissions)] = "missing"
+            for finished, job in enumerate(as_completed(jobs), start=1):
+                what = jobs[job]
+                note("Reading assignments ({} of {})".format(finished, len(jobs)))
                 try:
-                    result = gdrive.sync(conn, cfg, progress=note)
-                    counts["google_total"] = result["total"]
-                    counts["google_exported"] = result["exported"]
-                    for message in result["failed"][:3]:
-                        problems.append("google: {}".format(message))
-                except gdrive.GoogleError as exc:
-                    problems.append("google: {}".format(exc))
-            else:
-                problems.append("google: enabled but not connected")
+                    rows = job.result()
+                except CanvasError as exc:
+                    label = {"planner": "To-do list", "missing": "Missing work"}.get(
+                        what, names.get(what)
+                    )
+                    failed.setdefault(str(exc), []).append(str(label))
+                    failed_courses += what in names
+                    continue
+                if what == "planner":
+                    counts["planner"] = store.replace_planner(conn, rows)
+                elif what == "missing":
+                    missing = rows
+                else:
+                    counts["assignments"] += store.replace_assignments(conn, what, rows)
 
-        config.mark_token_registered(cfg)
-        cfg["last_sync_at"] = time.time()
-        config.save(cfg)
+        if names and failed_courses == len(names):
+            raise CanvasError(0, next(iter(failed)))
+        problems.extend("{}: {}".format(", ".join(sorted(hit)), why) for why, hit in failed.items())
+
+        # After the assignments: each course's own answer resets its missing flags.
+        counts["missing"] = store.mark_missing(
+            conn, [item.get("id") for item in missing if isinstance(item, dict)]
+        )
         store.set_meta(conn, "last_sync", now.isoformat())
-
-        store.finish_sync(conn, run_id, "ok", str(counts))
-        return {
-            "ok": True,
-            "counts": counts,
-            "problems": problems,
-            "finished_at": now.isoformat(),
-            "rate_remaining": client.rate_remaining,
-        }
     except CanvasError as exc:
-        store.finish_sync(conn, run_id, "error", str(exc))
-        raise SyncError(str(exc))
+        store.finish_sync(conn, run_id, "error", [str(exc)])
+        raise SyncError(str(exc), token_rejected=exc.status == 401)
     except Exception as exc:
-        store.finish_sync(conn, run_id, "error", "{}: {}".format(type(exc).__name__, exc))
+        store.finish_sync(
+            conn, run_id, "error", ["The sync stopped ({}).".format(type(exc).__name__)]
+        )
         raise
+
+    if (cfg.get("docs_dirs") or cfg.get("ingest_from")) and not skip_docs:
+        report = scan_documents(conn, cfg, note)
+        counts["docs"] = report["scanned"]
+        # An unreadable folder means part of the library is invisible. Say so
+        # instead of reporting a clean sync.
+        problems.extend("Your documents: {}".format(detail) for detail in report["errors"])
+
+    store.finish_sync(conn, run_id, "ok", problems)
+    return {
+        "ok": True,
+        "counts": counts,
+        "problems": problems,
+        "finished_at": now.isoformat(),
+        "rate_remaining": client.rate_remaining,
+    }

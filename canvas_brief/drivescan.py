@@ -14,10 +14,9 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional
 
 from . import docs as docio
-from .priority import find_signals
 
 SKIP_DIRS = {
     ".git",
@@ -31,62 +30,6 @@ SKIP_DIRS = {
 
 # Files that are local caches, not coursework.
 SKIP_SUFFIXES = {".tmp", ".lock", ".part", ".crdownload", ".icloud"}
-
-
-def candidate_roots() -> List[Path]:
-    """Well-known places a sync client might put school files."""
-    home = Path.home()
-    candidates = [
-        home / "Library" / "CloudStorage",
-        home / "Library" / "Mobile Documents" / "com~apple~CloudDocs",
-        home / "Google Drive",
-        home / "Dropbox",
-        home / "OneDrive",
-        home / "Documents",
-        home / "Desktop",
-        home / "Downloads",
-    ]
-    return [path for path in candidates if path.exists()]
-
-
-def discover(max_depth: int = 4) -> List[Dict[str, object]]:
-    """List folders that look like they hold coursework, so the user can pick one.
-
-    Heuristic only: folder name mentions school-ish words, or it contains a
-    decent number of documents. Never reads file contents here.
-    """
-    hints = ("course", "class", "school", "college", "uni", "semester", "syllab", "assign", "homework")
-    found: List[Dict[str, object]] = []
-
-    for root in candidate_roots():
-        base_depth = len(root.parts)
-        for current, dirnames, filenames in os.walk(str(root), followlinks=False):
-            depth = len(Path(current).parts) - base_depth
-            if depth >= max_depth:
-                dirnames[:] = []
-                continue
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
-
-            doc_count = sum(
-                1
-                for name in filenames
-                if Path(name).suffix.lower() in docio.DOC_EXTENSIONS
-            )
-            name_lower = Path(current).name.lower()
-            looks_school = any(hint in name_lower for hint in hints)
-
-            if doc_count >= 3 or (looks_school and doc_count >= 1):
-                found.append(
-                    {
-                        "path": current,
-                        "docs": doc_count,
-                        "reason": "name looks academic"
-                        if looks_school
-                        else "{} documents".format(doc_count),
-                    }
-                )
-    found.sort(key=lambda item: (-int(item["docs"]), str(item["path"])))
-    return found[:40]
 
 
 def is_cloud_placeholder(path: Path) -> bool:
@@ -114,7 +57,6 @@ def is_cloud_placeholder(path: Path) -> bool:
 def scan(
     roots: Iterable[str],
     known: Optional[Dict[str, object]] = None,
-    on_doc: Optional[Callable[[Dict[str, object]], None]] = None,
     max_files: int = 5000,
     errors: Optional[List[str]] = None,
     cloud_only: Optional[List[str]] = None,
@@ -230,12 +172,8 @@ def scan(
                         continue
 
                 excerpt = ""
-                signals: List[str] = []
                 if not unchanged:
-                    text = docio.extract_text(path)
-                    if text:
-                        excerpt = text[:1200]
-                        signals = find_signals(text)
+                    excerpt = docio.extract_text(path)[:1200]
 
                 results.append(
                     {
@@ -245,11 +183,8 @@ def scan(
                         "size": stat.st_size,
                         "sha256": digest,
                         "excerpt": excerpt,
-                        "signals": signals,
                     }
                 )
-                if on_doc is not None:
-                    on_doc(results[-1])
 
         if roots_ok is not None and not root_failed["value"]:
             roots_ok.append(str(root))

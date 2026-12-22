@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-from .priority import parse_when
+from . import config
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS courses (
@@ -98,18 +98,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_start ON work_sessions(start_at);
 """
 
 
-def _open(target: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(target), timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    # WAL lets the app read while the scheduled job writes. busy_timeout makes a
-    # competing writer wait instead of failing with "database is locked".
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA busy_timeout=5000;")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    return conn
-
-
-def _quarantine(target: Path) -> Optional[str]:
+def _quarantine(target: Path) -> bool:
     """Move a corrupt database aside so a fresh one can be created.
 
     The bytes are preserved (renamed, never deleted): a corrupt file is already
@@ -127,7 +116,7 @@ def _quarantine(target: Path) -> Optional[str]:
     try:
         target.rename(salvaged)
     except OSError:
-        return None
+        return False
     for suffix in ("-wal", "-shm"):
         sidecar = Path(str(target) + suffix)
         if sidecar.exists():
@@ -135,39 +124,74 @@ def _quarantine(target: Path) -> Optional[str]:
                 sidecar.rename(str(salvaged) + suffix)
             except OSError:
                 pass
-    return str(salvaged)
+    return True
 
 
-# Set when connect() had to quarantine a corrupt database, so the UI can say so.
-_last_recovery: Optional[str] = None
-
-
-def last_recovery() -> Optional[str]:
-    """Path of a corrupt database moved aside during connect(), if any."""
-    return _last_recovery
+def damaged_copies(target: Path) -> List[Path]:
+    """Corrupt databases moved aside earlier, oldest first."""
+    return sorted(target.parent.glob(target.name + ".corrupt-*[0-9]"))
 
 
 def connect(path: Optional[Path] = None) -> sqlite3.Connection:
-    from .config import db_path
-
-    global _last_recovery
-    target = path or db_path()
+    target = path or config.db_path()
     target.parent.mkdir(parents=True, exist_ok=True)
-    _last_recovery = None
+    conn = sqlite3.connect(str(target), timeout=5.0)
+    conn.row_factory = sqlite3.Row
     try:
-        return _open(target)
+        # WAL lets the app read while the scheduled job writes.
+        conn.execute("PRAGMA journal_mode=WAL")
+        return conn
+    except sqlite3.OperationalError:
+        conn.close()
+        raise  # locked or unreadable right now, which says nothing about the data
     except sqlite3.DatabaseError:
         # The file is not a usable database (truncated, overwritten, half a
         # write). Rather than crash every command, move it aside and start over.
-        salvaged = _quarantine(target)
-        if salvaged is None:
+        # Close only afterwards: closing makes SQLite delete the -wal file.
+        moved = _quarantine(target)
+        conn.close()
+        if not moved:
             raise
-        _last_recovery = salvaged
-        return _open(target)
+    return connect(target)
+
+
+# Bump when SCHEMA or ADDED_COLUMNS changes. Changes only ever add; older data stays readable.
+SCHEMA_VERSION = 2
+
+ADDED_COLUMNS = {
+    "assignments": (
+        ("excused", "INTEGER DEFAULT 0"),
+        ("redo", "INTEGER DEFAULT 0"),
+        ("lock_at", "TEXT DEFAULT ''"),
+    ),
+    "planner": (
+        ("assignment_id", "TEXT DEFAULT ''"),
+        ("points", "REAL"),
+        ("done", "INTEGER DEFAULT 0"),
+        ("checked_off", "INTEGER DEFAULT 0"),
+        ("missing", "INTEGER DEFAULT 0"),
+    ),
+}
 
 
 def init(conn: sqlite3.Connection) -> None:
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+        return
     conn.executescript(SCHEMA)
+    for table, columns in ADDED_COLUMNS.items():
+        present = {row["name"] for row in conn.execute("PRAGMA table_info({})".format(table))}
+        for name, kind in columns:
+            if name not in present:
+                conn.execute("ALTER TABLE {} ADD COLUMN {} {}".format(table, name, kind))
+    # Before version 2 the planner's state lived only in raw_json.
+    replace_planner(
+        conn,
+        [
+            json.loads(row["raw_json"])
+            for row in conn.execute("SELECT raw_json FROM planner WHERE raw_json IS NOT NULL")
+        ],
+    )
+    conn.execute("PRAGMA user_version = {}".format(SCHEMA_VERSION))
     conn.commit()
 
 
@@ -178,7 +202,7 @@ def upsert_courses(conn: sqlite3.Connection, courses: Iterable[Dict[str, Any]]) 
     rows = []
     now = time.time()
     for course in courses:
-        if not isinstance(course, dict):
+        if not isinstance(course, dict) or course.get("id") is None:
             continue
         enrollment = _current_enrollment(course)
         rows.append(
@@ -189,8 +213,9 @@ def upsert_courses(conn: sqlite3.Connection, courses: Iterable[Dict[str, Any]]) 
                 course.get("workflow_state") or "",
                 _as_float(enrollment.get("computed_current_score")),
                 enrollment.get("computed_current_grade") or "",
-                (course.get("term") or {}).get("name", "") if isinstance(course.get("term"), dict) else "",
-                json.dumps(course),
+                (course.get("term") or {}).get("name", "")
+                if isinstance(course.get("term"), dict)
+                else "",
                 now,
             )
         )
@@ -199,8 +224,8 @@ def upsert_courses(conn: sqlite3.Connection, courses: Iterable[Dict[str, Any]]) 
     conn.executemany(
         """
         INSERT INTO courses (id, name, course_code, workflow_state, current_score,
-                             current_grade, term, raw_json, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             current_grade, term, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             name=excluded.name,
             course_code=excluded.course_code,
@@ -208,13 +233,22 @@ def upsert_courses(conn: sqlite3.Connection, courses: Iterable[Dict[str, Any]]) 
             current_score=excluded.current_score,
             current_grade=excluded.current_grade,
             term=excluded.term,
-            raw_json=excluded.raw_json,
             updated_at=excluded.updated_at
         """,
         rows,
     )
     conn.commit()
     return len(rows)
+
+
+def retire_courses(conn: sqlite3.Connection, active_ids: Iterable[Any]) -> None:
+    """Courses Canvas no longer lists as active stop showing, but keep their data."""
+    active = {str(item) for item in active_ids}
+    gone = [
+        (row["id"],) for row in conn.execute("SELECT id FROM courses") if row["id"] not in active
+    ]
+    with conn:
+        conn.executemany("UPDATE courses SET workflow_state = 'inactive' WHERE id = ?", gone)
 
 
 # --------------------------------------------------------------- assignments
@@ -240,85 +274,125 @@ def upsert_assignments(
                 item.get("html_url") or "",
                 json.dumps(item.get("submission_types") or []),
                 1 if submission.get("submitted_at") else 0,
-                1 if submission.get("missing") else 0,
-                1 if submission.get("graded_at") else 0,
+                1
+                if submission.get("missing") or submission.get("late_policy_status") == "missing"
+                else 0,
+                1
+                if submission.get("graded_at") or submission.get("workflow_state") == "graded"
+                else 0,
                 _as_float(submission.get("score")),
+                1 if submission.get("excused") else 0,
+                1 if submission.get("redo_request") else 0,
+                item.get("lock_at") or "",
                 now,
             )
         )
-    if not rows:
-        return 0
-    conn.executemany(
-        """
-        INSERT INTO assignments (id, course_id, name, due_at, points_possible,
-                                 assignment_group_id, html_url, submission_types,
-                                 has_submitted, missing, graded, score, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-            name=excluded.name,
-            due_at=excluded.due_at,
-            points_possible=excluded.points_possible,
-            html_url=excluded.html_url,
-            submission_types=excluded.submission_types,
-            has_submitted=excluded.has_submitted,
-            missing=excluded.missing,
-            graded=excluded.graded,
-            score=excluded.score,
-            updated_at=excluded.updated_at
-        """,
-        rows,
-    )
-    conn.commit()
+    with conn:
+        conn.executemany(
+            """
+            INSERT INTO assignments (id, course_id, name, due_at, points_possible,
+                                     assignment_group_id, html_url, submission_types,
+                                     has_submitted, missing, graded, score,
+                                     excused, redo, lock_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                course_id=excluded.course_id,
+                name=excluded.name,
+                due_at=excluded.due_at,
+                points_possible=excluded.points_possible,
+                html_url=excluded.html_url,
+                submission_types=excluded.submission_types,
+                has_submitted=excluded.has_submitted,
+                missing=excluded.missing,
+                graded=excluded.graded,
+                score=excluded.score,
+                excused=excluded.excused,
+                redo=excluded.redo,
+                lock_at=excluded.lock_at,
+                updated_at=excluded.updated_at
+            """,
+            rows,
+        )
     return len(rows)
+
+
+def replace_assignments(
+    conn: sqlite3.Connection, course_id: Any, assignments: List[Dict[str, Any]]
+) -> int:
+    """Store a course's complete list and drop what its teacher deleted or unpublished.
+
+    Only for a list Canvas answered in full: anything not in it is removed.
+    """
+    count = upsert_assignments(conn, course_id, assignments)
+    keep = {str(item.get("id")) for item in assignments if isinstance(item, dict)}
+    gone = [
+        (row["id"],)
+        for row in conn.execute("SELECT id FROM assignments WHERE course_id = ?", (str(course_id),))
+        if row["id"] not in keep
+    ]
+    with conn:
+        conn.executemany("DELETE FROM assignments WHERE id = ?", gone)
+    return count
 
 
 # ------------------------------------------------------------------- planner
 
 
-def upsert_planner(conn: sqlite3.Connection, items: Iterable[Dict[str, Any]]) -> int:
+def replace_planner(conn: sqlite3.Connection, items: Iterable[Dict[str, Any]]) -> int:
+    """Store the planner feed, replacing the last one: it always covers the whole window."""
     rows = []
     now = time.time()
     for item in items:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or item.get("plannable_id") is None:
+            continue
+        kind = item.get("plannable_type") or ""
+        if kind == "announcement":
             continue
         plannable = item.get("plannable") if isinstance(item.get("plannable"), dict) else {}
-        title = (
-            plannable.get("name")
-            or plannable.get("title")
-            or item.get("plannable_type")
-            or "Untitled"
+        submissions = item.get("submissions") if isinstance(item.get("submissions"), dict) else {}
+        override = (
+            item.get("planner_override") if isinstance(item.get("planner_override"), dict) else {}
         )
-        key = "{}:{}".format(item.get("plannable_type") or "item", item.get("plannable_id"))
+        # A graded quiz or discussion has its own id here; assignment_id is the one the rest of Canvas uses.
+        assignment_id = (
+            item["plannable_id"] if kind == "assignment" else plannable.get("assignment_id")
+        )
+        missing = bool(submissions.get("missing"))
         rows.append(
             (
-                key,
-                str(item.get("course_id") or ""),
-                item.get("plannable_type") or "",
-                str(item.get("plannable_id") or ""),
-                title,
-                item.get("plannable_date") or "",
-                item.get("html_url") or item.get("context_name") or "",
-                json.dumps(item),
+                "{}:{}".format(kind or "item", item["plannable_id"]),
+                str(item.get("course_id") or plannable.get("course_id") or ""),
+                kind,
+                str(item["plannable_id"]),
+                plannable.get("title") or plannable.get("name") or "Untitled",
+                item.get("plannable_date")
+                or plannable.get("due_at")
+                or plannable.get("todo_date")
+                or "",
+                item.get("html_url") or "",
+                str(assignment_id or ""),
+                _as_float(plannable.get("points_possible")),
+                1
+                if submissions.get("submitted")
+                or submissions.get("excused")
+                or (submissions.get("graded") and not missing)
+                else 0,
+                1 if override.get("marked_complete") else 0,
+                1 if missing else 0,
                 now,
             )
         )
-    if not rows:
-        return 0
-    conn.executemany(
-        """
-        INSERT INTO planner (id, course_id, plannable_type, plannable_id, title,
-                             due_at, html_url, raw_json, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-            title=excluded.title,
-            due_at=excluded.due_at,
-            html_url=excluded.html_url,
-            raw_json=excluded.raw_json,
-            updated_at=excluded.updated_at
-        """,
-        rows,
-    )
-    conn.commit()
+    with conn:
+        conn.execute("DELETE FROM planner")
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO planner (id, course_id, plannable_type, plannable_id, title,
+                                            due_at, html_url, assignment_id, points, done,
+                                            checked_off, missing, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
     return len(rows)
 
 
@@ -337,7 +411,6 @@ def upsert_docs(conn: sqlite3.Connection, docs: Iterable[Dict[str, Any]]) -> int
                 int(doc.get("size") or 0),
                 doc.get("sha256") or "",
                 (doc.get("excerpt") or "")[:4000],
-                json.dumps(doc.get("signals") or []),
                 now,
             )
         )
@@ -345,28 +418,23 @@ def upsert_docs(conn: sqlite3.Connection, docs: Iterable[Dict[str, Any]]) -> int
         return 0
     conn.executemany(
         """
-        INSERT INTO docs (path, title, mtime, size, sha256, excerpt, signals, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO docs (path, title, mtime, size, sha256, excerpt, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(path) DO UPDATE SET
             title=excluded.title,
             mtime=excluded.mtime,
             size=excluded.size,
             sha256=excluded.sha256,
-            -- Unchanged files come back with excerpt '' and no signals (we did not
-            -- re-open them). Keep the text we already extracted rather than
-            -- blanking it; only replace when the content actually changed.
+            -- Unchanged files come back with excerpt '' (we did not re-open them).
+            -- Keep the text we already extracted; replace it only when the
+            -- content actually changed.
             excerpt=CASE WHEN excluded.sha256 = docs.sha256 THEN docs.excerpt ELSE excluded.excerpt END,
-            signals=CASE WHEN excluded.sha256 = docs.sha256 THEN docs.signals ELSE excluded.signals END,
             updated_at=excluded.updated_at
         """,
         rows,
     )
     conn.commit()
     return len(rows)
-
-
-def doc_hashes(conn: sqlite3.Connection) -> Dict[str, str]:
-    return {row["path"]: row["sha256"] for row in conn.execute("SELECT path, sha256 FROM docs")}
 
 
 def doc_index(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
@@ -381,10 +449,54 @@ def doc_index(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
     }
 
 
+def docs_version(conn: sqlite3.Connection) -> tuple:
+    """Changes whenever the indexed files do."""
+    return tuple(conn.execute("SELECT COUNT(*), MAX(updated_at) FROM docs").fetchone())
+
+
+def _under(folder: str) -> str:
+    return folder.rstrip("/") + "/"
+
+
+def count_docs_under(conn: sqlite3.Connection, folder: str) -> int:
+    prefix = _under(folder)
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM docs WHERE substr(path, 1, ?) = ?", (len(prefix), prefix)
+        ).fetchone()[0]
+    )
+
+
+def forget_docs_under(conn: sqlite3.Connection, folder: str, keep: Iterable[str] = ()) -> None:
+    """Drop a folder's files from the index, except those in a folder still being read."""
+    prefix = _under(folder)
+    kept = tuple(_under(item) for item in keep)
+    gone = [
+        (row["path"],)
+        for row in conn.execute("SELECT path FROM docs")
+        if row["path"].startswith(prefix) and not row["path"].startswith(kept)
+    ]
+    with conn:
+        conn.executemany("DELETE FROM docs WHERE path = ?", gone)
+
+
 def count_google_docs(conn: sqlite3.Connection) -> int:
-    """How many exported Google documents are indexed (path scheme gdrive://)."""
+    """How many Google documents are indexed as links (path scheme gdrive://)."""
     row = conn.execute("SELECT COUNT(*) FROM docs WHERE path LIKE 'gdrive://%'").fetchone()
     return int(row[0]) if row else 0
+
+
+def replace_drive_links(conn: sqlite3.Connection, links: List[Dict[str, Any]]) -> None:
+    """Index these Google files and forget the ones that are gone from Drive."""
+    upsert_docs(conn, links)
+    keep = {link["path"] for link in links}
+    gone = [
+        (row["path"],)
+        for row in conn.execute("SELECT path FROM docs WHERE path LIKE 'gdrive://%'")
+        if row["path"] not in keep
+    ]
+    with conn:
+        conn.executemany("DELETE FROM docs WHERE path = ?", gone)
 
 
 def prune_docs(
@@ -400,7 +512,7 @@ def prune_docs(
 
     Two safety rules:
 
-    * Rows with a URL-style scheme (gdrive://...) are exported Google documents,
+    * Rows with a URL-style scheme (gdrive://...) are links to Google documents,
       not local files. They are never in a folder scan's results, so they are
       excluded here or every rescan would delete them.
     * When `scope_prefixes` is given, only rows under those folders are
@@ -457,122 +569,85 @@ def start_sync(conn: sqlite3.Connection) -> int:
     return int(cursor.lastrowid)
 
 
-def finish_sync(conn: sqlite3.Connection, run_id: int, status: str, detail: str = "") -> None:
-    conn.execute(
-        "UPDATE sync_runs SET finished_at = ?, status = ?, detail = ? WHERE id = ?",
-        (time.time(), status, detail[:2000], run_id),
-    )
-    conn.commit()
+def finish_sync(conn: sqlite3.Connection, run_id: int, status: str, problems: List[str]) -> None:
+    with conn:
+        conn.execute(
+            "UPDATE sync_runs SET finished_at = ?, status = ?, detail = ? WHERE id = ?",
+            (time.time(), status, json.dumps(problems[:20]), run_id),
+        )
+        conn.execute("DELETE FROM sync_runs WHERE id <= ?", (run_id - 50,))
+
+
+def last_sync_problems(conn: sqlite3.Connection) -> List[str]:
+    """What went wrong the last time, including in the scheduled job nobody watched."""
+    row = conn.execute(
+        "SELECT detail FROM sync_runs WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    try:
+        found = json.loads(row["detail"]) if row else []
+    except (TypeError, ValueError):
+        return []  # written by an older version
+    return [str(item) for item in found] if isinstance(found, list) else []
 
 
 # ------------------------------------------------------------- query helpers
 
 
-def assignments_between(
-    conn: sqlite3.Connection, since: Optional[str] = None, limit: int = 5000
-) -> List[sqlite3.Row]:
-    """Assignments due after `since`, oldest first.
-
-    Filtering and ordering are done on *parsed* datetimes, not on the raw
-    strings. Comparing ISO strings works only while every timestamp shares one
-    format and offset; a naive value or a non-UTC offset would silently
-    mis-filter or mis-sort. Canvas sends UTC "Z" today, but the cost of parsing
-    a few hundred rows is nothing and the failure mode is invisible.
-
-    No aggressive LIMIT in SQL either: an earlier version capped rows sorted
-    oldest-first and silently dropped recent assignments off the end.
-    """
-    rows = list(
-        conn.execute(
-            """
-            SELECT a.*, c.name AS course_name, c.current_score AS course_score
-            FROM assignments a
-            LEFT JOIN courses c ON c.id = a.course_id
-            WHERE a.due_at != ''
-            """
-        )
-    )
-    since_dt = parse_when(since) if since else None
-    dated: List[Any] = []
-    for row in rows:
-        due = parse_when(row["due_at"])
-        if due is None:
-            continue
-        if since_dt is not None and due < since_dt:
-            continue
-        dated.append((due, row))
-    dated.sort(key=lambda item: item[0])
-    return [row for _due, row in dated[:limit]]
+# Finished as far as Canvas is concerned. A zero that Canvas filled in for work
+# never handed in is not finished, and neither is work handed back to redo.
+DONE_SQL = (
+    "(a.excused = 1 OR (coalesce(a.redo, 0) = 0 AND coalesce(a.missing, 0) = 0"
+    " AND (a.has_submitted = 1 OR a.graded = 1 OR a.score IS NOT NULL)))"
+)
 
 
-def assignment_ids(conn: sqlite3.Connection) -> set:
-    return {str(row[0]) for row in conn.execute("SELECT id FROM assignments")}
-
-
-def done_assignment_ids(conn: sqlite3.Connection) -> set:
-    """Assignments that are finished: submitted, graded, or holding a score.
-
-    Canvas's own grading state is the authority here. Treating "past the due
-    date" as "overdue" produced a briefing full of work that was already done.
-    """
-    return {
-        str(row[0])
+def open_assignments(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    """Unfinished assignments of current courses, undated ones included."""
+    return [
+        dict(row)
         for row in conn.execute(
             """
-            SELECT id FROM assignments
-            WHERE has_submitted = 1 OR graded = 1 OR score IS NOT NULL
+            SELECT a.id, a.course_id, a.name AS title, a.due_at, a.points_possible AS points,
+                   a.html_url, a.missing, a.redo, a.lock_at, a.submission_types,
+                   EXISTS (SELECT 1 FROM planner p
+                           WHERE p.assignment_id = a.id AND p.checked_off = 1) AS checked_off
+            FROM assignments a
+            LEFT JOIN courses c ON c.id = a.course_id
+            WHERE coalesce(c.workflow_state, '') != 'inactive' AND NOT {}
+            """.format(DONE_SQL)
+        )
+    ]
+
+
+def open_planner(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    """Unfinished planner entries that are not already in the assignments table."""
+    return [
+        dict(row)
+        for row in conn.execute(
+            """
+            SELECT p.id, p.course_id, p.plannable_type, p.title, p.due_at, p.points,
+                   p.html_url, p.missing, p.checked_off
+            FROM planner p
+            LEFT JOIN courses c ON c.id = p.course_id
+            WHERE p.done = 0 AND coalesce(c.workflow_state, '') != 'inactive'
+              AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.id = p.assignment_id)
             """
         )
-    }
-
-
-def clear_missing(conn: sqlite3.Connection) -> None:
-    conn.execute("UPDATE assignments SET missing = 0")
-    conn.commit()
+    ]
 
 
 def mark_missing(conn: sqlite3.Connection, ids: Iterable[Any]) -> int:
     """Flag assignments that Canvas' missing_submissions endpoint reports."""
-    clean = [str(item) for item in ids if item not in (None, "")]
-    if not clean:
-        return 0
-    placeholders = ",".join("?" for _ in clean)
-    cursor = conn.execute(
-        "UPDATE assignments SET missing = 1 WHERE id IN ({})".format(placeholders), clean
-    )
-    conn.commit()
-    return int(cursor.rowcount or 0)
-
-
-def upcoming_assignments(conn: sqlite3.Connection, limit: int = 5000) -> List[sqlite3.Row]:
-    return assignments_between(conn, limit=limit)
-
-
-def upcoming_planner(conn: sqlite3.Connection, limit: int = 300) -> List[sqlite3.Row]:
-    return list(
-        conn.execute(
-            """
-            SELECT p.*, c.name AS course_name, c.current_score AS course_score
-            FROM planner p
-            LEFT JOIN courses c ON c.id = p.course_id
-            WHERE p.due_at != ''
-            ORDER BY p.due_at ASC
-            LIMIT ?
-            """,
-            (limit,),
-        )
-    )
+    clean = [(str(item),) for item in ids if item not in (None, "")]
+    with conn:
+        conn.executemany("UPDATE assignments SET missing = 1 WHERE id = ?", clean)
+    return len(clean)
 
 
 def course_rows(conn: sqlite3.Connection) -> List[sqlite3.Row]:
-    return list(conn.execute("SELECT * FROM courses ORDER BY name"))
-
-
-def doc_rows(conn: sqlite3.Connection, limit: int = 200) -> List[sqlite3.Row]:
     return list(
         conn.execute(
-            "SELECT * FROM docs ORDER BY mtime DESC LIMIT ?",
-            (limit,),
+            "SELECT * FROM courses WHERE coalesce(workflow_state, '') != 'inactive' ORDER BY name"
         )
     )
 
@@ -599,12 +674,10 @@ def doc_by_path(conn: sqlite3.Connection, path: str) -> Optional[Dict[str, Any]]
 
 
 def _current_enrollment(course: Dict[str, Any]) -> Dict[str, Any]:
-    enrollments = course.get("enrollments")
-    if isinstance(enrollments, list):
-        for enrollment in enrollments:
-            if isinstance(enrollment, dict):
-                return enrollment
-    return {}
+    """The student enrolment: someone who also helps teach has others, without a grade."""
+    found = [e for e in course.get("enrollments") or [] if isinstance(e, dict)]
+    students = [e for e in found if e.get("type") in ("student", "StudentEnrollment")]
+    return (students or found or [{}])[0]
 
 
 # ------------------------------------------------------------- user actions
@@ -640,7 +713,9 @@ def clear_action(conn: sqlite3.Connection, assignment_id: Any) -> None:
 # ------------------------------------------------------------ work sessions
 
 
-def list_sessions(conn: sqlite3.Connection, include_dismissed: bool = False) -> List[Dict[str, Any]]:
+def list_sessions(
+    conn: sqlite3.Connection, include_dismissed: bool = False
+) -> List[Dict[str, Any]]:
     sql = "SELECT * FROM work_sessions"
     if not include_dismissed:
         sql += " WHERE status != 'dismissed'"
@@ -681,22 +756,6 @@ def set_session_status(conn: sqlite3.Connection, session_id: int, status: str) -
     conn.commit()
 
 
-def sessions_for(conn: sqlite3.Connection, assignment_id: Any) -> List[Dict[str, Any]]:
-    return [
-        dict(row)
-        for row in conn.execute(
-            "SELECT * FROM work_sessions WHERE assignment_id = ? AND status != 'dismissed'",
-            (str(assignment_id),),
-        )
-    ]
-
-
-def clear_sessions(conn: sqlite3.Connection) -> int:
-    cursor = conn.execute("DELETE FROM work_sessions")
-    conn.commit()
-    return int(cursor.rowcount or 0)
-
-
 # ------------------------------------------------------------ data inventory
 
 
@@ -716,7 +775,7 @@ def grade_estimates(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
                SUM(points_possible) AS possible,
                COUNT(*) AS graded
         FROM assignments
-        WHERE score IS NOT NULL AND points_possible > 0
+        WHERE score IS NOT NULL AND points_possible > 0 AND coalesce(excused, 0) = 0
         GROUP BY course_id
         """
     ):
@@ -733,36 +792,29 @@ def grade_estimates(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
     return estimates
 
 
-def counts(conn: sqlite3.Connection) -> Dict[str, int]:
-    def one(sql: str) -> int:
-        row = conn.execute(sql).fetchone()
-        return int(row[0]) if row else 0
-
-    return {
-        "courses": one("SELECT COUNT(*) FROM courses"),
-        "assignments": one("SELECT COUNT(*) FROM assignments"),
-        "planner": one("SELECT COUNT(*) FROM planner"),
-        "docs": one("SELECT COUNT(*) FROM docs"),
-        "sessions": one("SELECT COUNT(*) FROM work_sessions"),
-        "actions": one("SELECT COUNT(*) FROM user_actions"),
-        "syncs": one("SELECT COUNT(*) FROM sync_runs"),
-    }
+CANVAS_TABLES = ("assignments", "planner", "courses", "sync_runs")
+OWN_TABLES = ("docs", "meta", "user_actions", "work_sessions")
 
 
 def clear_synced_data(conn: sqlite3.Connection) -> None:
-    """Drop everything pulled from Canvas. Settings and Keychain are untouched."""
-    conn.executescript(
-        """
-        DELETE FROM assignments;
-        DELETE FROM planner;
-        DELETE FROM courses;
-        DELETE FROM sync_runs;
-        DELETE FROM meta;
-        DELETE FROM user_actions;
-        DELETE FROM work_sessions;
-        """
-    )
-    conn.commit()
+    """Drop everything pulled from Canvas. What you marked or planned yourself stays."""
+    with conn:
+        for table in CANVAS_TABLES:
+            conn.execute("DELETE FROM " + table)
+        conn.execute("DELETE FROM meta WHERE key = 'last_sync'")
+
+
+def clear_all(conn: sqlite3.Connection) -> None:
+    """Empty every table and shrink the file.
+
+    Emptied, not unlinked: this connection, the scheduled job and SQLite's -wal
+    file all still refer to the database while it is open.
+    """
+    with conn:
+        for table in CANVAS_TABLES + OWN_TABLES:
+            conn.execute("DELETE FROM " + table)
+    conn.execute("VACUUM")
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
 
 def _as_float(value: Any) -> Optional[float]:

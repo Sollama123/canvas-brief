@@ -1,21 +1,48 @@
 from __future__ import annotations
 
+import http.client
 import json
+import random
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-USER_AGENT = "canvas-brief/0.1 (local personal study planner)"
+from . import __version__
+
+USER_AGENT = "canvas-brief/{} (local personal study planner)".format(__version__)
+MAX_ATTEMPTS = 4
+MAX_PAGES = 200
 
 
 class CanvasError(Exception):
+    """``status`` is the HTTP status, or 0 when Canvas never answered usefully."""
+
     def __init__(self, status: int, message: str, url: str = "") -> None:
-        super().__init__("HTTP {}: {}".format(status, message))
+        super().__init__(message)
         self.status = status
         self.message = message
         self.url = url
+
+
+def _origin(url: str) -> Tuple[str, str]:
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme, parts.netloc.lower()
+
+
+class _SameSiteRedirects(urllib.request.HTTPRedirectHandler):
+    """urllib re-sends the Authorization header wherever a redirect points, so never leave Canvas."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        if _origin(newurl) != _origin(req.full_url):
+            raise CanvasError(
+                0,
+                "That address sends visitors on to {}. Use your school's own Canvas "
+                "address instead.".format(urllib.parse.urlsplit(newurl).netloc or "another site"),
+                req.full_url,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class Canvas:
@@ -23,31 +50,24 @@ class Canvas:
 
     Security note: Canvas personal access tokens inherit the full permissions of
     the account that created them. There is no read-only scope. So the read-only
-    guarantee lives here: ``_request`` refuses anything that is not a GET. No
-    code path in this project can submit an assignment, post a discussion reply,
-    delete a file or change a grade, even by accident.
+    guarantee lives here: ``_fetch`` is the only place that opens a connection and
+    it only ever sends GET. No code path in this project can submit an assignment,
+    post a discussion reply, delete a file or change a grade, even by accident.
     """
 
     ALLOWED_METHODS = ("GET",)
 
-    def __init__(
-        self,
-        base_url: str,
-        token: str,
-        timeout: int = 30,
-        verbose: bool = False,
-        max_pages: int = 60,
-    ) -> None:
+    def __init__(self, base_url: str, token: str, timeout: int = 30, verbose: bool = False) -> None:
         if not base_url:
-            raise CanvasError(0, "No Canvas base URL configured.")
+            raise CanvasError(0, "No Canvas address yet. Add it in Settings.")
         if not token:
-            raise CanvasError(0, "No Canvas token found (Keychain service 'canvas-token').")
+            raise CanvasError(401, "No Canvas token on this Mac. Add one in Settings.")
         self.base_url = base_url.rstrip("/")
         self._token = token
         self.timeout = timeout
         self.verbose = verbose
-        self.max_pages = max_pages
-        self.rate_remaining: Optional[int] = None
+        self.rate_remaining: Optional[float] = None
+        self._opener = urllib.request.build_opener(_SameSiteRedirects)
 
     # ------------------------------------------------------------------ core
 
@@ -55,151 +75,101 @@ class Canvas:
         if self.verbose:
             print("[canvas] " + message)
 
-    def _request(
-        self, path: str, params: Optional[Dict[str, Any]] = None
-    ) -> Tuple[Any, Dict[str, str]]:
-        url = self.base_url + path
-        if params:
-            clean = {k: v for k, v in params.items() if v is not None}
-            query = urllib.parse.urlencode(clean, doseq=True)
-            if query:
-                url = url + "?" + query
+    def _url(self, path: str, params: Optional[Dict[str, Any]] = None) -> str:
+        clean = {k: v for k, v in (params or {}).items() if v is not None}
+        query = urllib.parse.urlencode(clean, doseq=True)
+        return self.base_url + path + ("?" + query if query else "")
 
-        method = "GET"
-        if method not in self.ALLOWED_METHODS:
-            raise CanvasError(0, "Refused non-GET request to Canvas (read-only client).", url)
+    def _fetch(self, url: str) -> Tuple[Any, Dict[str, str]]:
+        """GET one URL as JSON, retrying throttling, server errors and dropped connections."""
+        if _origin(url) != _origin(self.base_url):
+            raise CanvasError(0, "Refused to send the Canvas token to another site.", url)
 
-        last_error: Optional[Exception] = None
-        for attempt in range(4):
-            request = urllib.request.Request(url, method=method)
+        last = CanvasError(0, "Canvas did not answer.", url)
+        for attempt in range(MAX_ATTEMPTS):
+            request = urllib.request.Request(url, method=self.ALLOWED_METHODS[0])
             request.add_header("Authorization", "Bearer " + self._token)
             request.add_header("Accept", "application/json")
             request.add_header("User-Agent", USER_AGENT)
+            retry_after: Optional[str] = None
             try:
-                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                with self._opener.open(request, timeout=self.timeout) as response:
                     headers = {k.lower(): v for k, v in response.getheaders()}
                     body = response.read()
-                    self._note_rate(headers)
-                    if not body:
-                        return None, headers
-                    try:
-                        return json.loads(body.decode("utf-8")), headers
-                    except ValueError:
-                        raise CanvasError(
-                            200, "Canvas returned something that is not JSON.", url
-                        )
-            except urllib.error.HTTPError as exc:
-                headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
-                detail = ""
+                self._note_rate(headers)
                 try:
-                    payload = json.loads(exc.read().decode("utf-8"))
-                    detail = str(payload.get("message") or payload.get("errors") or "")
-                except Exception:
-                    detail = ""
-                if exc.code == 429 or exc.code >= 500:
-                    last_error = CanvasError(exc.code, detail or "transient error", url)
-                    wait = _retry_after(headers, attempt)
-                    self._log("retrying in {:.1f}s after HTTP {}".format(wait, exc.code))
-                    time.sleep(wait)
-                    continue
-                if exc.code == 401:
+                    return (json.loads(body.decode("utf-8")) if body else None), headers
+                except ValueError:
                     raise CanvasError(
-                        401,
-                        "Token rejected. It may have expired (30-day maximum) or been "
-                        "revoked. Generate a new one in Canvas > Account > Settings.",
+                        0,
+                        "That address did not answer like Canvas. Use your school's Canvas "
+                        "address, for example school.instructure.com.",
                         url,
                     )
-                if exc.code == 403:
-                    raise CanvasError(
-                        403,
-                        "Canvas refused this request. Your school may restrict API "
-                        "access for students, or this endpoint may be disabled.",
-                        url,
+            except urllib.error.HTTPError as exc:
+                text = _read_error(exc)
+                # Canvas throttles with 429, and older instances with a 403 that says so.
+                throttled = exc.code == 429 or (exc.code == 403 and "rate limit" in text.lower())
+                if not throttled and exc.code < 500:
+                    # Canvas also answers 401 for "you may not see this"; only a refused
+                    # token comes with a WWW-Authenticate header.
+                    refused_token = exc.code == 401 and (
+                        "WWW-Authenticate" in (exc.headers or {}) or "access token" in text.lower()
                     )
-                raise CanvasError(exc.code, detail or str(exc.reason), url)
-            except urllib.error.URLError as exc:
-                last_error = CanvasError(0, "network error: {}".format(exc.reason), url)
-                time.sleep(_retry_after({}, attempt))
-                continue
-        raise CanvasError(0, "request failed after retries: {}".format(last_error), url)
+                    raise _http_error(
+                        401 if refused_token else 403 if exc.code == 401 else exc.code, url
+                    )
+                last = CanvasError(
+                    exc.code,
+                    "Canvas is limiting requests. Try again in a minute."
+                    if throttled
+                    else "Canvas had a problem (HTTP {}). Try again later.".format(exc.code),
+                    url,
+                )
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+                reason = getattr(exc, "reason", None) or exc
+                last = CanvasError(0, "Could not reach Canvas ({}).".format(reason), url)
+
+            if attempt < MAX_ATTEMPTS - 1:
+                wait = _backoff(retry_after, attempt)
+                self._log("retrying in {:.1f}s: {}".format(wait, last))
+                time.sleep(wait)
+        raise last
 
     def _note_rate(self, headers: Dict[str, str]) -> None:
-        remaining = headers.get("x-rate-limit-remaining")
-        if remaining is not None:
-            try:
-                self.rate_remaining = int(remaining)
-            except ValueError:
-                self.rate_remaining = None
+        """Canvas sends fractional numbers here, e.g. "599.48"."""
+        try:
+            self.rate_remaining = float(headers["x-rate-limit-remaining"])
+        except (KeyError, ValueError):
+            return
+        if self.rate_remaining < 100:
+            time.sleep(0.5)  # the quota refills quickly; easing off beats being refused
 
     def _paginate(self, path: str, params: Optional[Dict[str, Any]] = None) -> Iterator[Any]:
-        """Follow Canvas' Link-header pagination. Canvas caps pages at 100 items.
+        """Every item of a list endpoint, following Canvas' Link headers.
 
-        Retries a page on 429/5xx with the same backoff as ``_request``: a long
-        sync is many pages, and one transient hiccup should not lose the rest.
+        Raises instead of returning a short list: the caller deletes what Canvas no
+        longer lists, so "part of the answer" must never look like "the answer".
         """
-        page_params: Dict[str, Any] = dict(params or {})
-        page_params.setdefault("per_page", "100")
-        url = self.base_url + path
-        if page_params:
-            url = url + "?" + urllib.parse.urlencode(
-                {k: v for k, v in page_params.items() if v is not None}, doseq=True
-            )
-
-        pages = 0
-        while url and pages < self.max_pages:
-            pages += 1
-            raw = None
-            headers: Dict[str, str] = {}
-            for attempt in range(4):
-                request = urllib.request.Request(url, method="GET")
-                request.add_header("Authorization", "Bearer " + self._token)
-                request.add_header("Accept", "application/json")
-                request.add_header("User-Agent", USER_AGENT)
-                try:
-                    with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                        headers = {k.lower(): v for k, v in response.getheaders()}
-                        raw = response.read()
-                    break
-                except urllib.error.HTTPError as exc:
-                    page_headers = {
-                        k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])
-                    }
-                    if exc.code == 429 or exc.code >= 500:
-                        wait = _retry_after(page_headers, attempt)
-                        self._log("retrying page in {:.1f}s after HTTP {}".format(wait, exc.code))
-                        time.sleep(wait)
-                        continue
-                    raise CanvasError(exc.code, str(exc.reason), url)
-                except urllib.error.URLError as exc:
-                    time.sleep(_retry_after({}, attempt))
-                    if attempt == 3:
-                        raise CanvasError(0, "network error: {}".format(exc.reason), url)
-                    continue
-            if raw is None:
-                raise CanvasError(0, "page failed after retries", url)
-
-            self._note_rate(headers)
-            if not raw:
-                return
-            data = json.loads(raw.decode("utf-8"))
-            if isinstance(data, dict) and "items" in data:
-                for item in data["items"]:
-                    yield item
-            elif isinstance(data, list):
-                for item in data:
-                    yield item
-            else:
-                yield data
-                return
+        url: Optional[str] = self._url(path, {"per_page": "100", **(params or {})})
+        for _ in range(MAX_PAGES):
+            data, headers = self._fetch(str(url))
+            if not isinstance(data, list):
+                raise CanvasError(0, "Canvas sent something other than a list.", str(url))
+            yield from data
             url = _next_link(headers.get("link", ""))
-            if url:
-                time.sleep(0.1)  # be a polite client
+            if not url:
+                return
+        raise CanvasError(0, "Canvas kept sending more pages than expected.", str(url))
 
     # -------------------------------------------------------------- endpoints
 
     def self_user(self) -> Dict[str, Any]:
-        data, _ = self._request("/api/v1/users/self")
-        return data if isinstance(data, dict) else {}
+        data, _ = self._fetch(self._url("/api/v1/users/self"))
+        if not isinstance(data, dict) or data.get("id") is None:
+            raise CanvasError(0, "That address did not answer like Canvas.")
+        return data
 
     def courses(self) -> List[Dict[str, Any]]:
         """Active courses with grades if the school allows it."""
@@ -207,45 +177,33 @@ class Canvas:
             return list(
                 self._paginate(
                     "/api/v1/courses",
-                    {
-                        "enrollment_state": "active",
-                        "include[]": ["total_scores", "current_grading_period_scores", "term"],
-                        "state[]": ["available"],
-                    },
+                    {"enrollment_state": "active", "include[]": ["total_scores", "term"]},
                 )
             )
         except CanvasError as exc:
             if exc.status != 403:
                 raise
             # Some schools block grade includes; fall back to the bare list.
-            return list(
-                self._paginate("/api/v1/courses", {"enrollment_state": "active"})
-            )
+            return list(self._paginate("/api/v1/courses", {"enrollment_state": "active"}))
 
     def planner_items(self, start_date: str, end_date: str) -> List[Dict[str, Any]]:
-        """The best single endpoint: assignments, quizzes, calendar events and
-        personal to-dos in one dated feed. Usually requires no extra permissions."""
+        """The student's own dated feed: graded work, personal to-dos, calendar events."""
         return list(
             self._paginate(
-                "/api/v1/planner/items",
-                {"start_date": start_date, "end_date": end_date},
+                "/api/v1/planner/items", {"start_date": start_date, "end_date": end_date}
             )
         )
-
-    def todo(self) -> List[Dict[str, Any]]:
-        return list(self._paginate("/api/v1/users/self/todo"))
 
     def missing_submissions(self) -> List[Dict[str, Any]]:
         return list(self._paginate("/api/v1/users/self/missing_submissions"))
 
-    def upcoming_events(self) -> List[Dict[str, Any]]:
-        return list(self._paginate("/api/v1/users/self/upcoming_events"))
-
     def assignments(self, course_id: Any) -> List[Dict[str, Any]]:
         return list(
             self._paginate(
-                "/api/v1/courses/{}/assignments".format(course_id),
-                {"include[]": ["submission", "all_dates"], "order_by": "due_at"},
+                "/api/v1/courses/{}/assignments".format(
+                    urllib.parse.quote(str(course_id), safe="~")
+                ),
+                {"include[]": ["submission"], "order_by": "due_at"},
             )
         )
 
@@ -253,26 +211,41 @@ class Canvas:
 # --------------------------------------------------------------------- helpers
 
 
+def _read_error(exc: urllib.error.HTTPError) -> str:
+    with exc:
+        try:
+            return exc.read().decode("utf-8", errors="replace")
+        except (OSError, http.client.HTTPException):
+            return ""
+
+
+def _http_error(status: int, url: str) -> CanvasError:
+    if status == 401:
+        message = (
+            "Canvas rejected the token. It has probably expired or been deleted. "
+            "Make a new one in Canvas > Account > Settings."
+        )
+    elif status == 403:
+        message = "Canvas refused this request. Your school may limit what students can read."
+    elif status == 404:
+        message = "Canvas has nothing at that address."
+    else:
+        message = "Canvas refused the request (HTTP {}).".format(status)
+    return CanvasError(status, message, url)
+
+
 def _next_link(link_header: str) -> Optional[str]:
     """Extract the rel="next" URL from a Link header."""
-    if not link_header:
-        return None
-    for part in link_header.split(","):
+    for part in (link_header or "").split(","):
         segments = part.split(";")
-        if len(segments) < 2:
-            continue
-        url = segments[0].strip().strip("<>")
-        for attr in segments[1:]:
-            if 'rel="next"' in attr.replace(" ", ""):
-                return url
+        if any('rel="next"' in attr.replace(" ", "") for attr in segments[1:]):
+            return segments[0].strip().strip("<>")
     return None
 
 
-def _retry_after(headers: Dict[str, str], attempt: int) -> float:
-    value = headers.get("retry-after")
-    if value:
-        try:
-            return min(30.0, float(value))
-        except ValueError:
-            pass
-    return min(8.0, 0.75 * (2 ** attempt))
+def _backoff(retry_after: Optional[str], attempt: int) -> float:
+    try:
+        return max(0.0, min(30.0, float(retry_after or "")))
+    except ValueError:
+        # Jitter, so parallel requests that were refused together do not return together.
+        return 0.75 * (2**attempt) * random.uniform(0.75, 1.25)

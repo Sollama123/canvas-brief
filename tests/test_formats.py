@@ -87,7 +87,7 @@ class TestGoogleExportFormats(unittest.TestCase):
         self.assertIn("2026-12-09", text)
         self.assertIn("Points", text)
 
-    def test_a_scan_picks_up_all_three_and_mines_signals(self):
+    def test_a_scan_picks_up_all_three(self):
         make_docx(self.docs_dir / "Essay.docx", "Final exam 2026-12-15")
         make_pptx(self.docs_dir / "Slides.pptx", "Quiz due 2026-12-11")
         make_xlsx(self.docs_dir / "Tracker.xlsx", ["due 2026-12-09"])
@@ -96,11 +96,9 @@ class TestGoogleExportFormats(unittest.TestCase):
         self.assertEqual(report["scanned"], 3)
         self.assertEqual(len(report["new"]), 3)
 
-        # Text landed in the table and dates were turned into signals.
-        rows = list(self.conn.execute("SELECT title, excerpt, signals FROM docs"))
+        rows = list(self.conn.execute("SELECT title, excerpt FROM docs"))
         self.assertEqual(len(rows), 3)
         self.assertTrue(all(row["excerpt"] for row in rows))
-        mined = " ".join(row["signals"] for row in rows)
         self.assertTrue(any("2026-12" in row["excerpt"] for row in rows))
 
     def test_a_corrupt_export_does_not_break_the_scan(self):

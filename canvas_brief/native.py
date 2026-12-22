@@ -134,7 +134,6 @@ def scan(
                         # Kept as the title so keyword matching works the same
                         # as for a local document.
                         "excerpt": title,
-                        "signals": [],
                         "mtime": mtime,
                         "size": 0,
                         "sha256": "native:" + identifier,
