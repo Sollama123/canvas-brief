@@ -23,6 +23,7 @@ SESSION_MINUTES = 45
 # shortcut: fixed after-school hours, make them a setting if people ask for other ones
 SESSION_HOURS = (16, 17, 18, 19, 20)
 MAX_SUGGESTED_TASKS = 8
+MAX_SESSIONS_PER_DAY = 2
 
 Result = Dict[str, Any]
 
@@ -216,6 +217,7 @@ def suggest_sessions(conn: Any, cfg: Dict[str, Any]) -> Result:
         for item in groups[name]
         if item["kind"] not in ("event", "note") and item["hours"] <= 10 * 24
     ]
+    candidates.sort(key=lambda item: -item["score"])
     for item in candidates[:MAX_SUGGESTED_TASKS]:
         if item["id"] in covered:
             continue
@@ -237,7 +239,8 @@ def _plan_slots(
     slots: List[Tuple[datetime, datetime]] = []
     day = now.astimezone().date()
     while len(slots) < count and day <= deadline.astimezone().date():
-        for hour in SESSION_HOURS:
+        full = sum(s.astimezone().date() == day for s, _ in occupied) >= MAX_SESSIONS_PER_DAY
+        for hour in () if full else SESSION_HOURS:
             # Resolved per day, so 4 pm stays 4 pm across a clock change.
             start = datetime.combine(day, time(hour)).astimezone()
             end = start + timedelta(minutes=SESSION_MINUTES)

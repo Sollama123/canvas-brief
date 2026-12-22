@@ -12,6 +12,7 @@ const state = {
   week: null, // Monday of the week on show, or null for this week
   open: new Set(), // folded sections the user opened
   drawn: "",
+  drawing: "",
   connected: false,
   syncedAt: null,
   syncing: false,
@@ -27,7 +28,7 @@ function h(spec, props, ...children) {
     if (name.startsWith("on")) node.addEventListener(name.slice(2), value);
     else node.setAttribute(name, value === true ? "" : value);
   }
-  node.append(...children.flat().filter((child) => child || child === 0));
+  node.append(...children.flat(Infinity).filter((child) => child || child === 0));
   return node;
 }
 
@@ -72,11 +73,14 @@ const AGO = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
 /** A plain date such as 2026-12-24 is a day here, not midnight in Greenwich. */
 const day = (iso) => new Date(iso + "T12:00");
 
+/** The time column. Under a "Today" or "Tomorrow" heading the clock time is enough. */
 function when(item) {
   if (!item.due) return "";
   const due = new Date(item.due);
-  if (item.group === "today" || item.group === "tomorrow") return TIME.format(due);
+  if (item.group === "today") return (state.drawing === "today" ? "" : "Today ") + TIME.format(due);
+  if (item.group === "tomorrow") return (state.drawing === "today" ? "" : "Tomorrow ") + TIME.format(due);
   if (item.group === "week") return WEEKDAY.format(due) + " " + TIME.format(due);
+  if (item.group === "late") return capital(ago(item.due));
   return DAY.format(due);
 }
 
@@ -87,6 +91,7 @@ function ago(iso) {
   return AGO.format(Math.round(minutes / 60 / 24), "day");
 }
 
+const capital = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 const plural = (count, one, many = one + "s") => `${count} ${count === 1 ? one : many}`;
 
 // ---------------------------------------------------------------- pieces
@@ -146,7 +151,7 @@ function fold(key, spec, head, items, make = row) {
   const fill = () => list.childElementCount || list.append(...items.map(make));
   const open = state.open.has(key);
   if (open) fill();
-  const node = h(spec, { open }, h("summary", { "data-key": "fold " + key }, head), list);
+  const node = h(spec, { open }, h("summary", { "data-key": "fold " + key }, icon("next"), head), list);
   node.addEventListener("toggle", () => {
     if (node.open) {
       state.open.add(key);
@@ -221,7 +226,7 @@ function drawToday(data) {
         h("h2", null, "Do next"),
         title(focus),
         h("p.meta", null, about(focus, focus.due && LONG.format(new Date(focus.due)))),
-        h("p.why", null, sentence(focus.reasons)),
+        h("p.why", null, capital(focus.reasons.join(", ")) + "."),
         files(focus),
         h(
           "div.buttons",
@@ -240,11 +245,6 @@ function drawToday(data) {
     folded("undated", "No due date"),
     folded("away", "Done or hidden here"),
   ];
-}
-
-function sentence(parts) {
-  const text = parts.join(", ");
-  return text && text[0].toUpperCase() + text.slice(1) + ".";
 }
 
 function notice(problems) {
@@ -275,7 +275,7 @@ function connectForm(url, onDone) {
       "Access token",
       { type: "password" },
       "In Canvas, open Account, Settings, then New Access Token. ",
-      button("button.link.late", "Open that page", () => act("open_token_page", fields.url.input.value)),
+      button("button.link.go", "Open that page", () => act("open_token_page", fields.url.input.value)),
     ),
     expires: field("expires", "Token expiry date (optional)", { type: "date" }, "If you chose one in Canvas, this app reminds you in time."),
   };
@@ -454,8 +454,12 @@ function drawCourses({ courses }) {
           "course " + course.id,
           "details.course",
           [
-            h("h2", null, course.name),
-            h("p.meta", null, facts.length ? facts.flatMap((fact, i) => (i ? [", ", fact] : [fact])) : "Nothing open"),
+            h(
+              "div",
+              null,
+              h("h2", null, course.name),
+              h("p.meta", null, facts.length ? facts.flatMap((fact, i) => (i ? [", ", fact] : [fact])) : "Nothing open"),
+            ),
             course.score !== null &&
               h(
                 "span.grade",
@@ -463,8 +467,8 @@ function drawCourses({ courses }) {
                 Math.round(course.score * 10) / 10 + "%",
                 course.estimated && h("small", null, "estimate"),
               ),
-          ].filter(Boolean),
-          course.items,
+          ],
+          course.items.map((item) => ({ ...item, course: "" })),
         );
       }),
     ),
@@ -580,7 +584,7 @@ function drawSettings(data) {
           "div.line",
           null,
           h("div", null, h("p", null, folder.path), h(folder.exists ? "p.meta" : "p.meta.late", null, folder.exists ? plural(folder.count, "file") : "This folder is not there right now")),
-          button("button.button.quiet", "Remove", () => again(act("remove_folder", folder.path)), { "aria-label": "Stop reading " + folder.path }),
+          button("button.button.quiet", "Remove", () => again(act("remove_folder", folder.path)), { "aria-label": "Remove folder " + folder.path }),
         ),
       ),
       data.drive_links > 0 && h("p.meta", null, plural(data.drive_links, "Google document") + " found as links"),
@@ -723,6 +727,7 @@ async function load(force = false) {
 
   const main = $("main");
   const key = document.activeElement.dataset.key;
+  state.drawing = view;
   main.replaceChildren(...DRAW[view](data).filter(Boolean));
   main.removeAttribute("aria-busy");
   if (main.dataset.view !== view) main.scrollTop = 0;
@@ -771,5 +776,5 @@ async function start() {
   catchUp();
 }
 
-if (window.pywebview && window.pywebview.api) start();
+if (window.pywebview?.api?.today) start();
 else window.addEventListener("pywebviewready", start, { once: true });

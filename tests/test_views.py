@@ -6,6 +6,7 @@ import json
 import os
 import time as clock
 import unittest
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -205,11 +206,13 @@ class TestSessions(HomeTestCase):
     def test_sessions_are_before_the_deadline_and_do_not_overlap(self):
         for i in range(3):
             self.add_assignment(i, 1, "Lab", timedelta(days=4), 40)
-        self.assertEqual(self.suggest()["created"], 9)
+        self.assertGreaterEqual(self.suggest()["created"], 6)
         spans = sorted((parse_when(s["start_at"]), parse_when(s["end_at"])) for s in self.sessions())
         self.assertLess(spans[-1][1], datetime.now(timezone.utc) + timedelta(days=4))
         for (_, end), (start, _) in zip(spans, spans[1:]):
             self.assertLessEqual(end, start)
+        per_day = Counter(start.astimezone().date() for start, _ in spans)
+        self.assertLessEqual(max(per_day.values()), views.MAX_SESSIONS_PER_DAY)
 
     def test_late_work_gets_time_too(self):
         self.add_assignment(1, 1, "Lab", timedelta(days=-2), missing=True)
