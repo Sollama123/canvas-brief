@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0b1 (not released)
+## 1.0.0b1 (pre-release, 2026-12-22)
 
 ### Canvas Brief (Mac app and command line)
 
