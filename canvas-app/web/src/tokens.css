@@ -5,9 +5,11 @@
   --mint: #00c7be; --teal: #30b0c7; --cyan: #32ade6; --indigo: #5856d6; --purple: #af52de;
   --pink: #ff2d55; --brown: #a2845e; --gray: #8e8e93;
   --bg: #f2f2f7; --card: #fff; --raised: #fff;
-  --label: #000; --secondary: rgba(60, 60, 67, .6); --tertiary: rgba(60, 60, 67, .3);
+  --label: #000; --secondary: rgba(60, 60, 67, .82); --control: rgba(60, 60, 67, .62); --tertiary: rgba(60, 60, 67, .3);
   --fill: rgba(118, 118, 128, .12); --separator: rgba(60, 60, 67, .2);
   --selected: rgba(0, 122, 255, .12);
+  /* Text and filled controls: the system colours above are too light to read as either. */
+  --link: #0062cc; --late: #c9251b; --solid: #0066d6; --solid-red: #c9251b; --focus: rgba(0, 98, 204, .6);
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, "Helvetica Neue", sans-serif;
   --display: -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, "Helvetica Neue", sans-serif;
 }
@@ -17,9 +19,10 @@
     --mint: #63e6e2; --teal: #40c8e0; --cyan: #64d2ff; --indigo: #5e5ce6; --purple: #bf5af2;
     --pink: #ff375f; --brown: #ac8e68; --gray: #98989d;
     --bg: #000; --card: #1c1c1e; --raised: #2c2c2e;
-    --label: #fff; --secondary: rgba(235, 235, 245, .6); --tertiary: rgba(235, 235, 245, .3);
+    --label: #fff; --secondary: rgba(235, 235, 245, .68); --control: rgba(235, 235, 245, .5); --tertiary: rgba(235, 235, 245, .3);
     --fill: rgba(118, 118, 128, .24); --separator: rgba(84, 84, 88, .6);
     --selected: rgba(10, 132, 255, .22);
+    --link: #4da3ff; --late: #ff7b72; --focus: rgba(77, 163, 255, .7);
   }
 }
 * { box-sizing: border-box; }
@@ -29,4 +32,10 @@ body {
   -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums;
 }
 button, input, select, textarea { font: inherit; color: inherit; }
-:focus-visible { outline: 3px solid color-mix(in srgb, var(--blue) 55%, transparent); outline-offset: 1px; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 1px; }
+.button {
+  display: inline-block; border: 0; border-radius: 10px; padding: 10px 16px; min-height: 40px;
+  background: var(--solid); color: #fff; font-weight: 600; text-decoration: none; cursor: pointer;
+}
+.button.quiet { background: var(--fill); color: var(--label); }
+.button.danger { background: var(--solid-red); }

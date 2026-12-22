@@ -1,8 +1,9 @@
-// App state over the Rust core (compiled to WebAssembly). Every change is
-// written back to the encrypted vault before the next one starts.
+// App state over the Rust core (compiled to WebAssembly). Every change goes
+// back to the encrypted vault; changes made during a write share the next one.
 import init, { WebStore, planStudy, priorMinutes } from '../core/canvas_core_wasm.js';
 import * as vault from './vault.js';
 import { format } from './due.js';
+import { parseCanvasIcs, planImport } from './ics.js';
 
 // School work only, as on iOS: a course-code list ("BIO 201") or a task linked to an LMS item.
 const isSchool = (t) => /^[A-Z]{2,5}\s?\d{2,4}/.test(t.list) || /^(canvas|classroom|moodle):/.test(t.ref_id ?? '');
@@ -18,15 +19,24 @@ function dailyGoals(value) {
   };
 }
 
+/** Same task, field by field (arrays compare as text), so unchanged rows keep their object and do not render again. */
+const same = (a, b) => Object.keys(b).every((k) => a[k] === b[k] || (typeof b[k] === 'object' && String(a[k]) === String(b[k])));
+
 class App {
-  tasks = $state([]);
+  tasks = $state.raw([]);
+  refs = $state.raw(new Map()); // Canvas items by id, for their links
+  now = $state.raw(new Date()); // moves once a minute, so work turns overdue while you watch
+  dialog = $state.raw(null); // {title, text, value, action, danger, done}
   ready = $state(false);
   error = $state(null);
   progress = $state(null);
   goals = $state(dailyGoals());
-  toast = $state(null); // {text, undo}
+  toast = $state.raw(null); // {text, undo}
   #store;
-  #saving = Promise.resolve();
+  #saving = null; // the write in progress
+  #dirty = false;
+  #persist;
+  kept = $state(true); // false when the browser may clear our storage on its own
   #sync = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel('canvas-vault');
   #toastTimer;
 
@@ -37,19 +47,33 @@ class App {
       this.#store = new WebStore(json ?? undefined);
       try { this.goals = dailyGoals(JSON.parse(localStorage.getItem(goalsKey))); } catch { /* use defaults */ }
       if (!json && new URLSearchParams(location.search).has('demo')) this.#seed();
-      navigator.storage?.persist?.();
       // Another tab saved: reload its data so our next save doesn't overwrite it.
       if (this.#sync) this.#sync.onmessage = (e) => (e.data === 'wiped' ? location.reload() : this.#reload());
       this.#refresh();
+      this.#readRefs();
       this.ready = true;
+      setInterval(() => this.tick(), 60000);
     } catch (e) {
       this.error = `Couldn't open your encrypted data: ${e.message ?? e}`;
     }
   }
 
-  get lists() {
-    const names = new Set(['Inbox', ...this.tasks.map((t) => t.list)]);
-    return [...names].sort((a, b) => (a === 'Inbox' ? -1 : b === 'Inbox' ? 1 : a.localeCompare(b)));
+  /** Inbox, then every list with open work. */
+  lists = $derived.by(() => {
+    const names = new Set(this.tasks.filter((t) => t.status === 'open').map((t) => t.list));
+    names.delete('Inbox');
+    return ['Inbox', ...[...names].sort((a, b) => a.localeCompare(b))];
+  });
+
+  /** Re-read the clock: once a minute, and when the window comes back. */
+  tick() {
+    this.now = new Date();
+    this.refreshProgress();
+  }
+
+  /** Ask in the app's own dialog. Resolves to the text typed, true for a plain yes, or null. */
+  ask(options) {
+    return new Promise((done) => { this.dialog = { ...options, done }; });
   }
 
   add(title, list, due, priority = 0) {
@@ -81,12 +105,36 @@ class App {
   notify(text, undo) {
     clearTimeout(this.#toastTimer);
     this.toast = { text, undo };
-    this.#toastTimer = setTimeout(() => (this.toast = null), 5000);
+    this.#toastTimer = setTimeout(() => (this.toast = null), 8000);
   }
 
-  remove(id) {
-    this.#store.deleteTask(id);
+  remove(task) {
+    this.#store.deleteTask(task.id);
     this.#commit();
+    this.notify('Deleted', () => {
+      this.#store.restoreTask(JSON.stringify(task));
+      this.#commit();
+    });
+  }
+
+  /** Bring in a Canvas calendar feed file. Importing a newer one updates what changed. */
+  importCanvas(text) {
+    const { items, events } = parseCanvasIcs(text);
+    if (!items.length) {
+      return events ? 'That calendar has no Canvas assignments in it.' : 'That is not a Canvas calendar file. It should end in .ics.';
+    }
+    const { add, change } = planImport(items, this.tasks, this.refs);
+    for (const t of add) {
+      const task = JSON.parse(this.#store.createTask(t.title, t.list));
+      this.#store.updateTask(JSON.stringify({ ...task, due: t.due, ref_id: t.ref_id }));
+    }
+    for (const t of change) this.#store.updateTask(JSON.stringify(t));
+    // Items that left the feed stay known, or a deleted one would come back.
+    this.#store.replaceReferences('canvas', JSON.stringify([...new Map([...this.refs, ...items.map((i) => [i.id, i])]).values()]));
+    this.#readRefs();
+    this.#commit();
+    const parts = [add.length && `${add.length} added`, change.length && `${change.length} updated`].filter(Boolean);
+    return parts.length ? `Canvas: ${parts.join(', ')}.` : 'Canvas: nothing new.';
   }
 
   renameList(from, to) {
@@ -123,7 +171,7 @@ class App {
 
   /** Earliest-deadline-first plan for school work over evenings (4–9 PM) of the next `days` days. */
   plan(days = 7, sessionMinutes = 50, breakMinutes = 10) {
-    const now = Date.now() / 1000;
+    const now = this.now / 1000;
     const items = this.tasks
       .filter((t) => t.status === 'open' && t.due && isSchool(t))
       .map((t) => {
@@ -135,7 +183,7 @@ class App {
       .filter((i) => i.due > now && i.due < now + 14 * 86400 && i.minutes > 0);
     const windows = [];
     for (let d = 0; d < days; d++) {
-      const day = new Date();
+      const day = new Date(this.now);
       day.setDate(day.getDate() + d);
       const start = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 16).getTime() / 1000;
       const end = start + 5 * 3600;
@@ -148,6 +196,19 @@ class App {
     return this.#store.exportMarkdown();
   }
 
+  backup() {
+    return this.#store.toJson();
+  }
+
+  /** Replace everything with a backup. Throws, changing nothing, if the file is not one. */
+  async restore(json) {
+    if (!Array.isArray(JSON.parse(json)?.tasks)) throw new Error('no tasks in it');
+    this.#store = new WebStore(json);
+    this.#readRefs();
+    this.#commit();
+    await this.#saving;
+  }
+
   async eraseEverything() {
     this.#store.wipe();
     await this.#saving;
@@ -158,8 +219,16 @@ class App {
   }
 
   #refresh() {
-    this.tasks = JSON.parse(this.#store.tasks());
+    const old = new Map(this.tasks.map((t) => [t.id, t]));
+    this.tasks = JSON.parse(this.#store.tasks()).map((t) => {
+      const before = old.get(t.id);
+      return before && same(before, t) ? before : t;
+    });
     this.refreshProgress();
+  }
+
+  #readRefs() {
+    this.refs = new Map(JSON.parse(this.#store.references()).map((r) => [r.id, r]));
   }
 
   async #reload() {
@@ -169,6 +238,7 @@ class App {
       if (!json) return;
       this.#store = new WebStore(json);
       this.#refresh();
+      this.#readRefs();
     } catch (e) {
       this.error = `Changed in another tab. Reload this page. (${e.message ?? e})`;
     }
@@ -176,11 +246,24 @@ class App {
 
   #commit() {
     this.#refresh();
-    const json = this.#store.toJson();
-    // Serialise writes so an older snapshot can never land after a newer one.
-    this.#saving = this.#saving.then(() => vault.save(json)).then(() => this.#sync?.postMessage(1)).catch((e) => {
-      this.error = `Couldn't save: ${e.message ?? e}`;
-    });
+    this.#dirty = true;
+    this.#saving ??= this.#write().finally(() => (this.#saving = null));
+  }
+
+  /** One write at a time, always of the newest state, so an older one can never land last. */
+  async #write() {
+    try {
+      while (this.#dirty) {
+        this.#dirty = false;
+        await vault.save(this.#store.toJson());
+      }
+      this.error = null;
+      this.#sync?.postMessage(1);
+      this.#persist ??= navigator.storage?.persist?.().then((kept) => (this.kept = kept)); // once there is something to keep
+    } catch (e) {
+      this.#dirty = false;
+      this.error = `Not saved: ${e.message ?? e}. Your change is only in this tab. Save a backup in Settings before you close it.`;
+    }
   }
 
   // Synthetic sample data for screenshots (?demo on first run). None of it is real.
