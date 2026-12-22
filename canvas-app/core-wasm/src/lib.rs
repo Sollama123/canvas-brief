@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use canvas_core::{StudyItem, StudyWindow, TaskItem};
+use canvas_core::{Reference, StudyItem, StudyWindow, TaskItem};
 use wasm_bindgen::prelude::*;
 
 fn err(e: impl std::fmt::Display) -> JsError {
@@ -47,18 +47,15 @@ impl WebStore {
         json(&self.0.references())
     }
 
-    #[wasm_bindgen(js_name = changeSets)]
-    pub fn change_sets(&self, limit: u32) -> String {
-        json(&self.0.recent_change_sets(limit))
+    #[wasm_bindgen(js_name = replaceReferences)]
+    pub fn replace_references(&self, source: String, refs: String) -> Result<(), JsError> {
+        let refs: Vec<Reference> = serde_json::from_str(&refs).map_err(err)?;
+        self.0.replace_references(source, refs).map_err(err)
     }
 
     #[wasm_bindgen(js_name = applyOps)]
     pub fn apply_ops(&self, ops: String) -> Result<String, JsError> {
         self.0.apply_ops(ops).map(|r| json(&r)).map_err(err)
-    }
-
-    pub fn undo(&self, change_set_id: String) -> Result<(), JsError> {
-        self.0.undo(change_set_id).map_err(err)
     }
 
     #[wasm_bindgen(js_name = createTask)]
@@ -75,6 +72,12 @@ impl WebStore {
     #[wasm_bindgen(js_name = deleteTask)]
     pub fn delete_task(&self, id: String) -> Result<(), JsError> {
         self.0.delete_task(id).map_err(err)
+    }
+
+    #[wasm_bindgen(js_name = restoreTask)]
+    pub fn restore_task(&self, task: String) -> Result<(), JsError> {
+        let task: TaskItem = serde_json::from_str(&task).map_err(err)?;
+        self.0.restore_task(task).map_err(err)
     }
 
     #[wasm_bindgen(js_name = renameList)]
@@ -113,9 +116,4 @@ pub fn plan_study(items: String, windows: String, max_session_minutes: u32, brea
 #[wasm_bindgen(js_name = priorMinutes)]
 pub fn prior_minutes(title: String, priority: u8) -> u32 {
     canvas_core::prior_minutes(title, priority)
-}
-
-#[wasm_bindgen(js_name = coreVersion)]
-pub fn core_version() -> String {
-    canvas_core::core_version()
 }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "core-wasm", "proto", "server"]
+members = ["core", "core-wasm"]
 
 [profile.release]
 lto = true

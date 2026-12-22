@@ -124,14 +124,15 @@ impl Db {
         let t = self.tasks.iter().find(|t| t.id == id)?;
         let anchor = match t.due.as_deref() {
             Some(d) => d.to_string(),
-            // shortcut: the offset is the one the host last passed to `progress`; 0 (UTC) until then.
-            None => {
-                let local = t.completed_at.unwrap_or_else(now) + i64::from(LOCAL_OFFSET.load(Ordering::Relaxed));
-                let (y, m, d) = civil_from_days(local.div_euclid(86_400));
-                format!("{y:04}-{m:02}-{d:02}")
-            }
+            None => local_day(t.completed_at.unwrap_or_else(now)),
         };
-        let due = advance_due(&anchor, t.recurrence.as_deref()?)?;
+        let rule = t.recurrence.as_deref()?;
+        let mut due = advance_due(&anchor, rule)?;
+        // A repeat that was missed for a while comes back once, not once per missed day.
+        let today = local_day(now());
+        while due.get(..10)? < today.as_str() {
+            due = advance_due(&due, rule)?;
+        }
         if self.tasks.iter().any(|o| o.status == TaskStatus::Open && o.title == t.title && o.due.as_deref() == Some(due.as_str())) {
             return None;
         }
@@ -578,6 +579,16 @@ impl Store {
         })
     }
 
+    /// Take back a `delete_task`: the task as it was, unless its id is in use again.
+    pub fn restore_task(&self, task: TaskItem) -> Result<(), CoreError> {
+        self.mutate(|db| {
+            if db.task_mut(&task.id).is_none() {
+                db.archived_completions.remove(&task.id);
+                db.tasks.push(task);
+            }
+        })
+    }
+
     /// Replace every reference from one source (e.g. "canvas") in one go.
     pub fn replace_references(&self, source: String, refs: Vec<Reference>) -> Result<(), CoreError> {
         self.mutate(|db| {
@@ -823,6 +834,13 @@ pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// The host's local date at a timestamp.
+// shortcut: the offset is the one the host last passed to `progress`; 0 (UTC) until then.
+fn local_day(ts: i64) -> String {
+    let (y, m, d) = civil_from_days((ts + i64::from(LOCAL_OFFSET.load(Ordering::Relaxed))).div_euclid(86_400));
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -1052,7 +1070,7 @@ mod tests {
     fn completing_a_repeating_task_schedules_the_next_one() {
         let (store, _, _) = temp_store();
         store
-            .apply_ops(r#"{"ops":[{"op":"add","title":"Water plants","due":"2026-12-04","repeat":"every week","list":"Home"}]}"#.into())
+            .apply_ops(r#"{"ops":[{"op":"add","title":"Water plants","due":"2126-12-04","repeat":"every week","list":"Home"}]}"#.into())
             .unwrap();
         let first = store.tasks()[0].clone();
         assert_eq!(first.recurrence.as_deref(), Some("weekly"));
@@ -1060,7 +1078,7 @@ mod tests {
         let r = store.apply_ops(format!(r#"{{"ops":[{{"op":"complete","id":"{}"}}]}}"#, first.id)).unwrap();
         let open: Vec<TaskItem> = store.tasks().into_iter().filter(|t| t.status == TaskStatus::Open).collect();
         assert_eq!(open.len(), 1);
-        assert_eq!(open[0].due.as_deref(), Some("2026-12-11"));
+        assert_eq!(open[0].due.as_deref(), Some("2126-12-11"));
         assert_eq!(r.change_set.changes[1].detail, "repeats weekly");
 
         // Undo removes the new copy and reopens the original.
@@ -1177,8 +1195,8 @@ mod tests {
     fn undated_repeat_anchors_on_the_local_day() {
         let store = Store::in_memory(None).unwrap();
         let t = store.create_task("Water plants".into(), "Home".into()).unwrap();
-        // 2026-12-06 04:00 UTC is still Dec 5 at UTC-8.
-        let at = 1_796_529_600;
+        // 2126-12-06 04:00 UTC is still Dec 5 at UTC-8. (Past dates would be moved up to today.)
+        let at = 4_952_203_200;
         LOCAL_OFFSET.store(-8 * 3600, Ordering::Relaxed);
         let anchor = {
             let mut db = store.db.lock().unwrap();
@@ -1189,7 +1207,36 @@ mod tests {
             db.next_occurrence(&t.id).unwrap().due
         };
         LOCAL_OFFSET.store(0, Ordering::Relaxed);
-        assert_eq!(anchor.as_deref(), Some("2026-12-06"));
+        assert_eq!(anchor.as_deref(), Some("2126-12-06"));
+    }
+
+    #[test]
+    fn a_long_missed_repeat_comes_back_once_and_not_in_the_past() {
+        let store = Store::in_memory(None).unwrap();
+        let mut t = store.create_task("Stretch".into(), "Health".into()).unwrap();
+        t.due = Some("2026-01-02T07:00".into());
+        t.recurrence = Some("daily".into());
+        t.status = TaskStatus::Done;
+        store.update_task(t).unwrap();
+        let open: Vec<TaskItem> = store.tasks().into_iter().filter(|t| t.status == TaskStatus::Open).collect();
+        assert_eq!(open.len(), 1);
+        let due = open[0].due.clone().unwrap();
+        // A day of slack: another test moves the shared UTC offset.
+        assert!(due[..10] >= local_day(now() - 86_400)[..], "{due}");
+        assert!(due.ends_with("T07:00"));
+    }
+
+    #[test]
+    fn a_deleted_task_can_be_restored_with_its_completion() {
+        let store = Store::in_memory(None).unwrap();
+        let t = store.create_task("Essay".into(), "ENG 1".into()).unwrap();
+        store.update_task(TaskItem { status: TaskStatus::Done, ..t.clone() }).unwrap();
+        let done = store.tasks()[0].clone();
+        store.delete_task(t.id.clone()).unwrap();
+        store.restore_task(done.clone()).unwrap();
+        store.restore_task(done.clone()).unwrap();
+        assert_eq!(store.tasks(), vec![done]);
+        assert_eq!(store.progress_with_offsets(now(), |_| 0, 3, 0).total_tasks, 1);
     }
 
     #[test]
