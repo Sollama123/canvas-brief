@@ -7,316 +7,42 @@
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
+<svg hidden>
+  <symbol id="i-today" viewBox="0 0 20 20"><path d="M4 6h12M4 10h12M4 14h7"/></symbol>
+  <symbol id="i-week" viewBox="0 0 20 20"><rect x="3" y="4" width="14" height="13" rx="2"/><path d="M3 8h14M7 2.5v3M13 2.5v3"/></symbol>
+  <symbol id="i-courses" viewBox="0 0 20 20"><path d="M4 4.5h5a1 1 0 0 1 1 1V16a1.5 1.5 0 0 0-1.5-1.5H4zM16 4.5h-5a1 1 0 0 0-1 1V16a1.5 1.5 0 0 1 1.5-1.5H16z"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 20 20"><path d="M3 6h7M14 6h3M3 14h3M10 14h7"/><circle cx="12" cy="6" r="2"/><circle cx="8" cy="14" r="2"/></symbol>
+  <symbol id="i-search" viewBox="0 0 20 20"><circle cx="9" cy="9" r="5"/><path d="m13 13 4 4"/></symbol>
+  <symbol id="i-check" viewBox="0 0 20 20"><path d="m5.5 10.5 3 3 6-7"/></symbol>
+  <symbol id="i-hide" viewBox="0 0 20 20"><path d="M6 6l8 8M14 6l-8 8"/></symbol>
+  <symbol id="i-back" viewBox="0 0 20 20"><path d="m12 5-5 5 5 5"/></symbol>
+  <symbol id="i-next" viewBox="0 0 20 20"><path d="m8 5 5 5-5 5"/></symbol>
+  <symbol id="i-file" viewBox="0 0 20 20"><path d="M5.5 3h6L15 6.5V17H5.5zM11 3v4h4"/></symbol>
+  <symbol id="i-sync" viewBox="0 0 20 20"><path d="M15.5 7A6 6 0 0 0 5 6.5M4.5 13A6 6 0 0 0 15 13.5M15.8 3.5V7.2H12M4.2 16.5v-3.7H8"/></symbol>
+</svg>
+
 <div class="app">
-
-  <aside class="sidebar">
-    <div class="brand">
-      <div class="logo" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8">
-          <rect x="3.5" y="4.5" width="17" height="16" rx="3"></rect>
-          <path d="M3.5 9.5h17"></path>
-          <path d="M8 3v3M16 3v3"></path>
-          <path d="M7.5 13.5h4M7.5 17h7"></path>
-        </svg>
-      </div>
-      <div class="brand-text">
-        <strong>Canvas Brief</strong>
-        <span>local · private</span>
-      </div>
-    </div>
-
-    <nav class="nav" id="nav">
-      <button class="nav-btn active" data-view="reminders">
-        <span class="nav-dot"></span>Reminders
-      </button>
-      <button class="nav-btn" data-view="dashboard">
-        <span class="nav-dot"></span>Overview
-      </button>
-      <button class="nav-btn" data-view="planner">
-        <span class="nav-dot"></span>Planner
-      </button>
-      <button class="nav-btn" data-view="settings">
-        <span class="nav-dot"></span>Settings
-      </button>
+  <aside class="side">
+    <label class="search">
+      <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+      <input type="search" id="search" placeholder="Search" aria-label="Search work and files" autocomplete="off" spellcheck="false">
+    </label>
+    <nav aria-label="Main">
+      <button type="button" data-view="today"><svg class="icon" aria-hidden="true"><use href="#i-today"/></svg>Today</button>
+      <button type="button" data-view="week"><svg class="icon" aria-hidden="true"><use href="#i-week"/></svg>Week</button>
+      <button type="button" data-view="courses"><svg class="icon" aria-hidden="true"><use href="#i-courses"/></svg>Courses</button>
+      <button type="button" data-view="settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>Settings</button>
     </nav>
-
-    <div class="sidebar-foot">
-      <div class="sync-label">Last Canvas sync</div>
-      <div class="sync-time" id="lastSync">—</div>
-      <div class="sync-label" style="margin-top:8px">Drive material</div>
-      <div class="sync-time" id="driveStatus">checking…</div>
-      <button class="btn primary block" id="refreshBtn">Refresh Canvas</button>
-      <div class="sync-status" id="refreshStatus"></div>
+    <div class="sync" id="sync" hidden>
+      <span id="syncText"></span>
+      <button type="button" class="button quiet" id="syncButton"><svg class="icon" aria-hidden="true"><use href="#i-sync"/></svg>Sync now</button>
     </div>
   </aside>
-
-  <main class="main">
-
-    <!-- ------------------------------------------------------- reminders -->
-    <section class="view" id="view-reminders">
-      <header class="view-head">
-        <div>
-          <h1 id="remindHeadline">You need to do this</h1>
-          <p class="sub" id="remindSub">—</p>
-        </div>
-        <div class="head-actions">
-          <button class="btn ghost" id="remindRefresh">Refresh</button>
-        </div>
-      </header>
-      <div id="remindFocus"></div>
-      <div class="remind-list" id="remindList"></div>
-    </section>
-
-    <!-- ------------------------------------------------------- dashboard -->
-    <section class="view" id="view-dashboard" hidden>
-      <header class="view-head">
-        <div>
-          <h1>Today</h1>
-          <p class="sub" id="dashSub">—</p>
-        </div>
-      </header>
-
-      <div class="stats">
-        <div class="stat">
-          <div class="stat-num" id="statToday">—</div>
-          <div class="stat-label">Due today</div>
-        </div>
-        <div class="stat">
-          <div class="stat-num" id="statWeek">—</div>
-          <div class="stat-label">Next 7 days</div>
-        </div>
-        <div class="stat alert">
-          <div class="stat-num" id="statMissing">—</div>
-          <div class="stat-label">Missing</div>
-        </div>
-      </div>
-
-      <div class="card find-card">
-        <div class="find-row">
-          <input type="search" id="docSearch" placeholder="Find a file on this Mac — try a topic, a title, or a teacher's name" spellcheck="false" autocomplete="off">
-          <span class="hint" id="docSearchHint"></span>
-        </div>
-        <div class="doc-results" id="docResults" hidden></div>
-      </div>
-
-      <h2 class="section-title">What should I work on now?</h2>
-      <div class="recs" id="recommendations">
-        <div class="empty">Loading…</div>
-      </div>
-
-      <div class="two-col">
-        <div>
-          <h2 class="section-title">Due today</h2>
-          <div class="list" id="dueTodayList"></div>
-        </div>
-        <div>
-          <h2 class="section-title hot">Missing work</h2>
-          <div class="list" id="missingList"></div>
-        </div>
-      </div>
-
-      <h2 class="section-title">Upcoming deadlines</h2>
-      <div class="list" id="upcomingList"></div>
-
-      <h2 class="section-title">Courses</h2>
-      <div class="card table-card">
-        <table class="table">
-          <thead>
-            <tr><th>Course</th><th class="num">Grade</th><th class="num">Open</th><th class="num">Missing</th><th>Next due</th></tr>
-          </thead>
-          <tbody id="coursesBody"></tbody>
-        </table>
-        <p class="hint" id="gradeNote" hidden></p>
-      </div>
-    </section>
-
-    <!-- --------------------------------------------------------- planner -->
-    <section class="view" id="view-planner" hidden>
-      <header class="view-head">
-        <div>
-          <h1>Planner</h1>
-          <p class="sub">Deadlines, exams and suggested work sessions</p>
-        </div>
-        <div class="head-actions">
-          <button class="btn ghost" id="prevWeek" aria-label="Previous week">←</button>
-          <span class="week-label" id="plannerLabel">—</span>
-          <button class="btn ghost" id="nextWeek" aria-label="Next week">→</button>
-          <button class="btn ghost" id="thisWeek">This week</button>
-          <button class="btn" id="suggestBtn">Suggest sessions</button>
-          <button class="btn ghost" id="exportIcsBtn" title="Write the suggested sessions to an .ics file you can import into your calendar">Export .ics</button>
-        </div>
-      </header>
-
-      <div class="planner-note">
-        Sessions are suggestions stored only on this Mac. Nothing is added to your
-        calendar unless you export it yourself.
-      </div>
-
-      <div class="week" id="plannerGrid"></div>
-    </section>
-
-    <!-- -------------------------------------------------------- settings -->
-    <section class="view" id="view-settings" hidden>
-      <header class="view-head">
-        <div>
-          <h1>Settings</h1>
-          <p class="sub">Everything here stays on this Mac.</p>
-        </div>
-      </header>
-
-      <div class="card">
-        <h3>Canvas connection</h3>
-        <label class="field">
-          <span>Canvas URL</span>
-          <input type="text" id="canvasUrl" placeholder="school.instructure.com" spellcheck="false">
-        </label>
-        <div class="row-inline">
-          <button class="btn" id="saveCanvasBtn">Save URL</button>
-          <span class="hint" id="canvasHint"></span>
-        </div>
-
-        <div class="divider"></div>
-
-        <div class="token-row">
-          <div>
-            <div class="token-label">Access token</div>
-            <div class="token-status" id="tokenStatus">Checking…</div>
-          </div>
-          <button class="btn ghost" id="toggleTokenBtn">Update token</button>
-        </div>
-        <div class="token-form" id="tokenForm" hidden>
-          <label class="field">
-            <span>New token (stored in your login Keychain)</span>
-            <input type="password" id="tokenInput" placeholder="Paste your token" spellcheck="false" autocomplete="off">
-          </label>
-          <div class="row-inline">
-            <button class="btn" id="saveTokenBtn">Save to Keychain</button>
-            <span class="hint">Canvas caps these at 30 days.</span>
-          </div>
-        </div>
-      </div>
-
-      <div class="card">
-        <h3>Sync schedule</h3>
-        <p class="muted">Runs in the background via launchd, even when this app is closed.</p>
-        <div class="row-inline">
-          <label class="field inline">
-            <span>Hour</span>
-            <input type="number" id="hourInput" min="0" max="23" step="1">
-          </label>
-          <label class="field inline">
-            <span>Minute</span>
-            <input type="number" id="minuteInput" min="0" max="59" step="5">
-          </label>
-          <button class="btn" id="applyScheduleBtn">Apply schedule</button>
-        </div>
-      </div>
-
-      <div class="card">
-        <h3>School documents</h3>
-        <p class="muted">Read-only. Syllabi and PDFs are scanned locally for dates and topics.</p>
-        <p class="muted" id="docsIndexed"></p>
-        <div class="doc-list" id="docsList"></div>
-        <div class="row-inline">
-          <button class="btn ghost" id="addFolderBtn">Add folder…</button>
-          <button class="btn ghost" id="importDriveBtn" title="Copy new uploads from your Drive folder into the local one">Import from Drive</button>
-          <button class="btn" id="rescanBtn">Rescan now</button>
-          <span class="hint" id="rescanStatus"></span>
-        </div>
-        <div class="divider"></div>
-        <label class="field inline">
-          <span>Rescan every</span>
-          <input type="number" id="rescanEvery" min="0" max="1440" step="5">
-          <span>minutes (0 = off)</span>
-        </label>
-        <div class="row-inline">
-          <button class="btn" id="applyRescanBtn">Apply</button>
-          <span class="hint">Runs in the background via launchd — no Canvas calls, just your folder.</span>
-        </div>
-        <p class="hint" id="lastScan"></p>
-      </div>
-
-      <div class="card">
-        <h3>Google Docs, Sheets &amp; Slides</h3>
-        <p class="muted">
-          Google Docs are not files — the local scanner can't read them. With this
-          on, the app exports their text through Google's API, read-only, and folds
-          it into your briefing.
-        </p>
-        <div class="token-row">
-          <div>
-            <div class="token-label">Connection</div>
-            <div class="token-status" id="googleStatus">Checking…</div>
-          </div>
-          <button class="btn ghost" id="googleToggleBtn">Set up</button>
-        </div>
-
-        <div id="googleSetup" hidden>
-          <label class="field">
-            <span>OAuth client ID</span>
-            <input type="text" id="googleClientId" placeholder="…apps.googleusercontent.com" spellcheck="false" autocomplete="off">
-          </label>
-          <label class="field">
-            <span>OAuth client secret</span>
-            <input type="password" id="googleClientSecret" placeholder="GOCSPX-…" spellcheck="false" autocomplete="off">
-          </label>
-          <div class="row-inline">
-            <button class="btn" id="googleConnectBtn">Connect Google</button>
-            <span class="hint">Stored in your Keychain, never in a file.</span>
-          </div>
-          <div class="device-box" id="googleDevice" hidden>
-            <div class="device-code" id="googleCode">—</div>
-            <div class="hint">Enter that code at the page that just opened, then this window finishes on its own.</div>
-          </div>
-        </div>
-
-        <div class="divider"></div>
-        <div class="row-inline">
-          <button class="btn" id="googleSyncBtn">Export now</button>
-          <button class="btn ghost" id="googleDisconnectBtn">Disconnect</button>
-          <span class="hint" id="googleSyncStatus"></span>
-        </div>
-        <p class="hint" id="googleLast"></p>
-      </div>
-
-      <div class="card">
-        <h3>Notifications</h3>
-        <label class="switch-row">
-          <input type="checkbox" id="notifyToggle">
-          <span>Show a macOS notification after each sync</span>
-        </label>
-      </div>
-
-      <div class="card danger-zone">
-        <h3>Data stored on this Mac</h3>
-        <div class="notice warn" id="recoveryNotice" hidden></div>
-        <div class="data-list" id="dataList"></div>
-        <div class="row-inline end">
-          <button class="btn ghost" id="revealBtn">Show in Finder</button>
-          <button class="btn danger" id="deleteSyncedBtn">Delete synced data</button>
-          <button class="btn danger" id="deleteAllBtn">Delete everything</button>
-        </div>
-        <p class="hint">
-          Deleting removes local files only. Your Canvas token in Keychain is left alone,
-          and nothing is ever uploaded.
-        </p>
-      </div>
-    </section>
-
-  </main>
+  <main id="main" tabindex="-1" aria-busy="true"></main>
 </div>
 
-<div class="toast" id="toast" hidden></div>
-<div class="overlay" id="overlay" hidden>
-  <div class="modal">
-    <h3 id="modalTitle">Are you sure?</h3>
-    <p id="modalBody"></p>
-    <div class="modal-actions">
-      <button class="btn ghost" id="modalCancel">Cancel</button>
-      <button class="btn danger" id="modalConfirm">Confirm</button>
-    </div>
-  </div>
-</div>
+<div class="toast" id="toast" role="status" hidden></div>
+<dialog id="dialog" aria-labelledby="dialogTitle"></dialog>
 
 <script src="app.js"></script>
 </body>

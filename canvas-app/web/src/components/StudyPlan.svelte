@@ -20,7 +20,8 @@
   const mins = (b) => Math.min(Math.max(1, Math.round((b.end - b.start) / 60)), unlogged(b));
   const log = (b) => app.logStudy(b.item_id, mins(b));
   const colorOf = (id) => listColor(app.tasks.find((t) => t.id === id)?.list ?? 'Inbox');
-  const clock = (t) => new Date(t * 1000).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  const TIME = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+  const clock = (t) => TIME.format(t * 1000);
 
   function download() {
     const url = URL.createObjectURL(new Blob([buildIcs(plan.blocks)], { type: 'text/calendar' }));
@@ -35,10 +36,10 @@
   }
 </script>
 
-<p class="footnote intro">School work due in the next two weeks, fitted into 4–9 PM each evening, earliest deadline first. In the iPhone, iPad and Mac apps the plan works around your calendar.</p>
+<p class="footnote intro">School work due in the next two weeks, fitted into 4–9 PM each evening, earliest deadline first. It does not know your calendar, so move what clashes.</p>
 
 {#if plan.blocks.length}
-  <button class="link" onclick={download}>Download .ics</button>
+  <p class="intro"><button class="button quiet" onclick={download}>Download for your calendar (.ics)</button></p>
 {/if}
 
 {#if plan.at_risk.length}
@@ -59,13 +60,13 @@
         <span class="label">{b.title}</span>
         <span class="time">{clock(b.start)} – {clock(b.end)}</span>
         {#if mins(b) > 0}
-          <button class="link" onclick={() => log(b)} aria-label="Log {mins(b)} minutes on {b.title}">Log {mins(b)} min</button>
+          <button class="link" onclick={() => log(b)} aria-label="Log {mins(b)} min on {b.title}">Log {mins(b)} min</button>
         {/if}
       </div>
     {/each}
   </div>
 {:else}
-  <p class="empty">Nothing due in the next two weeks needs study time.</p>
+  <p class="empty">No school work due in the next two weeks. Work counts as school work when it came from Canvas or its list is named like a course, for example BIO 201.</p>
 {/each}
 
 <style>
@@ -73,6 +74,6 @@
   .group { background: var(--bg); }
   .bar { width: 4px; align-self: stretch; border-radius: 2px; }
   .time { color: var(--secondary); font-size: 13px; white-space: nowrap; }
-  .risk { color: var(--red); }
+  .risk { color: var(--late); }
   .empty { color: var(--secondary); text-align: center; margin-top: 14vh; }
 </style>

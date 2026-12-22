@@ -6,6 +6,7 @@ struct Moodle: SchoolSource {
     let site: URL
     let token: String
     var sourceName: String { "Moodle" }
+    var idPrefix: String { "moodle" }
 
     init?(site: String, token: String?) {
         var s = site.trimmingCharacters(in: .whitespacesAndNewlines)

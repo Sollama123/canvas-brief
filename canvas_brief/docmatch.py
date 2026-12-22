@@ -14,29 +14,122 @@ UI shows them.
 
 from __future__ import annotations
 
+import heapq
 import re
-from typing import Any, Dict, Iterable, List, Optional
+import unicodedata
+from typing import Any, Dict, Iterable, List, Set, Union
 
 # Words too common to tell two school files apart. Kept short on purpose: a
 # token we drop can never create a match, so dropping too much is the safer
 # mistake.
 STOPWORDS = {
-    "the", "and", "for", "with", "your", "you", "this", "that", "from", "copy",
-    "of", "a", "an", "to", "in", "on", "at", "by", "my", "our", "we", "is",
-    "are", "be", "as", "it", "or", "if", "do", "done", "new", "untitled",
-    "part", "final", "project", "unit", "quiz", "test", "exam", "essay",
-    "assignment", "work", "worksheet", "activity", "doc", "document", "file",
-    "pdf", "draft", "student", "name", "date", "period", "class", "grade",
-    "week", "day", "chapter", "lesson", "homework", "hw", "notes", "review",
-    "guide", "study", "practice", "page", "pages", "sheet", "template",
+    "the",
+    "and",
+    "for",
+    "with",
+    "your",
+    "you",
+    "this",
+    "that",
+    "from",
+    "copy",
+    "of",
+    "a",
+    "an",
+    "to",
+    "in",
+    "on",
+    "at",
+    "by",
+    "my",
+    "our",
+    "we",
+    "is",
+    "are",
+    "be",
+    "as",
+    "it",
+    "or",
+    "if",
+    "do",
+    "done",
+    "new",
+    "untitled",
+    "part",
+    "final",
+    "project",
+    "unit",
+    "quiz",
+    "test",
+    "exam",
+    "essay",
+    "assignment",
+    "work",
+    "worksheet",
+    "activity",
+    "doc",
+    "document",
+    "file",
+    "pdf",
+    "draft",
+    "student",
+    "name",
+    "date",
+    "period",
+    "class",
+    "grade",
+    "week",
+    "day",
+    "chapter",
+    "lesson",
+    "homework",
+    "hw",
+    "notes",
+    "review",
+    "guide",
+    "study",
+    "practice",
+    "page",
+    "pages",
+    "sheet",
+    "template",
 }
 
 _WORD = re.compile(r"[^\W_]+", re.UNICODE)
 
 
+def _words(text: Any) -> List[str]:
+    # macOS hands out file names with accents split off their letters; Canvas does not.
+    return _WORD.findall(unicodedata.normalize("NFC", str(text or "")).lower())
+
+
+class Library:
+    """The indexed files with their words looked up once, not once per assignment."""
+
+    def __init__(self, docs: Iterable[Dict[str, Any]]) -> None:
+        self.docs = list(docs)
+        self.names: List[Set[str]] = []
+        self.in_name: Dict[str, List[int]] = {}
+        self.in_body: Dict[str, List[int]] = {}
+        for index, doc in enumerate(self.docs):
+            name = set(_words(doc.get("title")))
+            self.names.append(name)
+            for word in name:
+                self.in_name.setdefault(word, []).append(index)
+            for word in set(_words(doc.get("excerpt"))) - name:
+                self.in_body.setdefault(word, []).append(index)
+
+
+Docs = Union[Library, List[Dict[str, Any]]]
+
+
+def _library(docs: Docs) -> Library:
+    return docs if isinstance(docs, Library) else Library(docs)
+
+
 def terms(text: str) -> List[str]:
     """Significant words, in order, without duplicates."""
-    words = [w for w in _WORD.findall((text or "").lower()) if len(w) > 2]
+    words = [w for w in _words(text) if len(w) > 2]
     keep = [w for w in words if w not in STOPWORDS]
     # If the title was nothing but stopwords ("Final Project"), fall back to the
     # raw words rather than matching nothing at all.
@@ -48,21 +141,6 @@ def terms(text: str) -> List[str]:
             seen.add(word)
             out.append(word)
     return out[:12]
-
-
-def _has(word: str, haystack: str) -> bool:
-    """Whole-word containment, so 'art' does not match 'start'."""
-    start = 0
-    while True:
-        index = haystack.find(word, start)
-        if index < 0:
-            return False
-        before = haystack[index - 1] if index else " "
-        after_index = index + len(word)
-        after = haystack[after_index] if after_index < len(haystack) else " "
-        if not before.isalnum() and not after.isalnum():
-            return True
-        start = index + 1
 
 
 def _snippet(text: str, words: Iterable[str], width: int = 180) -> str:
@@ -113,36 +191,30 @@ def _kind(path: str) -> str:
     }.get(suffix, "file")
 
 
-def _public(doc: Dict[str, Any], score: int, hits: List[str], snippet: str) -> Dict[str, Any]:
+def _public(doc: Dict[str, Any], score: int, hits: List[str]) -> Dict[str, Any]:
     from . import native
 
     path = str(doc.get("path") or "")
     is_drive = native.is_native_path(path)
-    url = doc.get("url") or (native.url_for(path) if is_drive else "")
     return {
         "path": path,
         "title": doc.get("title") or path.rsplit("/", 1)[-1],
         "folder": path.rsplit("/", 1)[0] if ("/" in path and not is_drive) else "",
         "kind": _kind(path),
         "score": score,
-        "hits": hits[:4],
-        "snippet": snippet,
-        "modified": doc.get("mtime") or 0,
-        "url": url or "",
+        "snippet": _snippet(str(doc.get("excerpt") or ""), hits),
         "is_drive": is_drive,
     }
 
 
-def _numbers(text: str) -> set:
-    return {w for w in _WORD.findall((text or "").lower()) if w.isdigit()}
+def _best(library: Library, scored: List[tuple], limit: int) -> List[Dict[str, Any]]:
+    best = heapq.nsmallest(
+        limit, scored, key=lambda item: (-item[0], -float(library.docs[item[1]].get("mtime") or 0))
+    )
+    return [_public(library.docs[index], score, hits) for score, index, hits in best]
 
 
-def match(
-    docs: List[Dict[str, Any]],
-    title: str,
-    course: str = "",
-    limit: int = 3,
-) -> List[Dict[str, Any]]:
+def match(docs: Docs, title: str, course: str = "", limit: int = 3) -> List[Dict[str, Any]]:
     """Files that plausibly belong to one assignment.
 
     Rules, in order of weight:
@@ -162,67 +234,62 @@ def match(
     words = terms(title)
     if not words:
         return []
+    library = _library(docs)
     course_words = set(terms(course)) - {"class", "school"}
-    wanted_numbers = _numbers(title)
+    wanted_numbers = {w for w in _words(title) if w.isdigit()}
     single_strong = len(words) == 1 and len(words[0]) >= 6
 
+    name_hits: Dict[int, List[str]] = {}
+    body_hits: Dict[int, List[str]] = {}
+    for word in words:
+        for index in library.in_name.get(word, ()):
+            name_hits.setdefault(index, []).append(word)
+        for index in library.in_body.get(word, ()):
+            body_hits.setdefault(index, []).append(word)
+
     scored: List[tuple] = []
-    for doc in docs:
-        name = str(doc.get("title") or "").lower()
-        body = str(doc.get("excerpt") or "").lower()
-        if not name and not body:
-            continue
-        name_hits = [w for w in words if _has(w, name)]
-        body_hits = [w for w in words if w not in name_hits and _has(w, body)]
-        hits = name_hits + body_hits
+    for index in name_hits.keys() | body_hits.keys():
+        named = name_hits.get(index, [])
+        hits = named + body_hits.get(index, [])
         # Body-only evidence needs three separate words; two is usually a
         # coincidence ("step" + "statement" in an unrelated file).
-        if not name_hits and len(body_hits) < 3:
+        if not named and len(hits) < 3:
             continue
-        if len(hits) < 2 and not (single_strong and name_hits):
+        if len(hits) < 2 and not (single_strong and named):
             continue
-        score = 4 * len(name_hits) + len(body_hits)
-        if course_words and any(_has(w, name) for w in course_words):
+        score = 3 * len(named) + len(hits)
+        if course_words & library.names[index]:
             score += 2
-        stray = _numbers(name) - wanted_numbers
-        if stray and wanted_numbers:
+        if wanted_numbers and any(
+            w.isdigit() and w not in wanted_numbers for w in library.names[index]
+        ):
             score -= 4
-        if score < 2:
-            continue
-        snippet = _snippet(body, hits)
-        scored.append((score, len(name_hits), doc, hits, snippet))
-
-    scored.sort(key=lambda item: (-item[0], -float(item[2].get("mtime") or 0)))
-    return [_public(doc, score, hits, snippet) for score, _, doc, hits, snippet in scored[:limit]]
+        if score >= 2:
+            scored.append((score, index, hits))
+    return _best(library, scored, limit)
 
 
-def search(
-    docs: List[Dict[str, Any]],
-    query: str,
-    limit: int = 25,
-) -> List[Dict[str, Any]]:
-    """Keyword search: all words must appear somewhere, name hits rank higher."""
-    words = terms(query) or [w for w in _WORD.findall((query or "").lower()) if len(w) > 1]
+def search(docs: Docs, query: str, limit: int = 25) -> List[Dict[str, Any]]:
+    """Keyword search: all words must appear somewhere, name hits rank higher.
+
+    The last word counts from its first letters, because it may still be being typed.
+    """
+    words = terms(query) or [w for w in _words(query) if len(w) > 1]
     if not words:
         return []
-    results: List[tuple] = []
-    for doc in docs:
-        name = str(doc.get("title") or "").lower()
-        body = str(doc.get("excerpt") or "").lower()
-        name_hits = [w for w in words if _has(w, name)]
-        body_hits = [w for w in words if w not in name_hits and _has(w, body)]
-        if len(name_hits) + len(body_hits) < len(words):
-            continue  # every word must be present, like a search box should be
-        score = 6 * len(name_hits) + 2 * len(body_hits)
-        hits = name_hits + body_hits
-        results.append((score, doc, hits, _snippet(body, hits)))
-    results.sort(key=lambda item: (-item[0], -float(item[1].get("mtime") or 0)))
-    return [_public(doc, score, hits, snippet) for score, doc, hits, snippet in results[:limit]]
+    library = _library(docs)
 
+    def find(word: str, prefix: bool) -> Dict[int, int]:
+        points: Dict[int, int] = {}
+        for table, worth in ((library.in_body, 2), (library.in_name, 6)):
+            found = [w for w in table if w.startswith(word)] if prefix else [word]
+            for form in found:
+                for index in table.get(form, ()):
+                    points[index] = worth
+        return points
 
-def count_indexed(docs: List[Dict[str, Any]]) -> Dict[str, int]:
-    counts: Dict[str, int] = {}
-    for doc in docs:
-        kind = _kind(str(doc.get("path") or ""))
-        counts[kind] = counts.get(kind, 0) + 1
-    return counts
+    totals = find(words[0], len(words) == 1)
+    for position, word in enumerate(words[1:], start=2):
+        more = find(word, position == len(words))
+        totals = {index: totals[index] + more[index] for index in totals.keys() & more.keys()}
+    return _best(library, [(score, index, words) for index, score in totals.items()], limit)

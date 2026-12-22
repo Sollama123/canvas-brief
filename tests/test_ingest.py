@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -51,6 +52,7 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(second["copied"], 0)
         self.assertEqual(second["unchanged"], 1)
 
+    @unittest.skipUnless(sys.platform == "darwin", "only macOS allows a link with an empty target")
     def test_cloud_only_placeholders_are_counted_not_copied(self):
         real = self.source / "real.txt"
         real.write_text("content", encoding="utf-8")

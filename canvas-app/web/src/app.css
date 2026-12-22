@@ -5,8 +5,8 @@ button { cursor: pointer; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 .plain { background: none; border: 0; padding: 0; text-align: left; }
-.link { background: none; border: 0; color: var(--blue); padding: 6px 4px; min-height: 44px; }
-.link.danger { color: var(--red); }
+.link { background: none; border: 0; color: var(--link); text-decoration: none; padding: 6px 4px; min-height: 44px; }
+.link.danger { color: var(--late); }
 
 .field {
   width: 100%; border: 0; border-radius: 10px; background: var(--fill);
@@ -22,4 +22,4 @@ textarea.field { resize: vertical; min-height: 72px; }
   border: 0; background: var(--fill); border-radius: 8px; padding: 5px 8px;
 }
 .footnote { color: var(--secondary); font-size: 13px; margin: 6px 14px 22px; }
-.section-title { color: var(--secondary); font-size: 13px; text-transform: uppercase; letter-spacing: .02em; margin: 22px 14px 6px; }
+.section-title { color: var(--secondary); font-size: 13px; font-weight: 600; margin: 22px 14px 6px; }

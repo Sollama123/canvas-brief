@@ -1,5 +1,7 @@
 # Canvas App Roadmap: iPad, Mac, web, Slack, accounts, sharing, end-to-end encrypted sync
 
+> **Status: a plan, not a description.** The server, wire format and Slack parts were only scaffolding and have been removed from the repository. The web app and the iPad and Mac apps exist and work without an account. Nothing is deployed, and the project is no longer maintained.
+
 ## Context
 
 Canvas App today is an iPhone-only, local-only app (SwiftUI + Rust privacy core, private repo `OLLAMA123/canvas-app`). All data lives in one encrypted file (`store.cva`) on one phone. The goal is to put the product on iPad, Mac, the web and Slack, with secure login, a database, and sharing with other people, without giving up the privacy promise. That promise is that no student data reaches an AI or the server in readable form.

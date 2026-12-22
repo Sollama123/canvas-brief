@@ -1,221 +1,181 @@
+"""What is due, what matters and what to do next.
+
+The app, the daily page and the notification all read this one answer, so they
+can never disagree about what is still open.
+
+A *past due date* is not the same as *work you owe*. Canvas grades most work, so
+anything submitted, graded or excused is done and disappears. What is left past
+its date is either flagged missing by Canvas (late), or unclear, and those two
+are kept apart.
+"""
+
 from __future__ import annotations
 
-import json
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urljoin
 
-from . import docmatch, store
-from .priority import hours_until, parse_when, score_item
+from . import store
+from .priority import classify, parse_when, score_item
 
-# Planner entry types that are not work you can do anything about.
-IGNORED_PLANNER_TYPES = {"announcement", ""}
+# Canvas keeps missing work around all term. After this long it stops being
+# urgent and moves to the "worth checking" group.
+LATE_DAYS = 21
 
-# How far back to look for genuinely-missing work. Canvas keeps old missing
-# submissions around forever; we care about recent ones.
-MISSING_LOOKBACK_DAYS = 21
-
-# A past-due item with no submission and no grade is ambiguous: the teacher may
-# simply not collect it online. We keep it, but muted, never in "start here".
-STALE_LIMIT = 8
+GROUPS = ("late", "today", "tomorrow", "week", "later", "check", "undated", "away")
+# What a student can act on now, and what "do next" is chosen from.
+DUE_SOON = ("late", "today", "tomorrow", "week")
 
 
-def assemble(
-    conn: Any,
-    cfg: Dict[str, Any],
-    now: Optional[datetime] = None,
-) -> Dict[str, Any]:
-    """Turn database rows into the ranked structure the briefing renders.
-
-    The distinction that matters: a *past due date* is not the same as *work you
-    owe*. Canvas grades most assignments, so anything graded or submitted is done
-    and disappears. What is left is either explicitly flagged missing by Canvas
-    or ambiguous, and those are treated very differently.
-    """
+def assemble(conn: Any, cfg: Dict[str, Any], now: Optional[datetime] = None) -> Dict[str, Any]:
     reference = now or datetime.now(timezone.utc)
-    horizon_days = int(cfg.get("week_days") or 7)
-    urgent_hours = int(cfg.get("urgent_hours") or 48)
-    horizon = reference + timedelta(days=horizon_days)
-    lookback = reference - timedelta(days=MISSING_LOOKBACK_DAYS)
+    courses = course_table(conn)
+    by_id = {course["id"]: course for course in courses}
+    actions = store.get_actions(conn)
+    base = cfg.get("canvas_base_url") or ""
 
-    courses = [dict(row) for row in store.course_rows(conn)]
-    course_names = {str(c.get("id")): c.get("name") or "" for c in courses}
-    course_scores: Dict[str, float] = {}
-    for course in courses:
-        score = course.get("current_score")
-        if isinstance(score, (int, float)):
-            course_scores[str(course.get("id"))] = float(score)
-
-    covered: Set[str] = store.assignment_ids(conn)
-    done_ids: Set[str] = store.done_assignment_ids(conn)
-
-    overdue: List[Dict[str, Any]] = []
-    stale: List[Dict[str, Any]] = []
-    upcoming: List[Dict[str, Any]] = []
-
-    for row in store.assignments_between(conn, since=lookback.isoformat()):
-        record = dict(row)
-        assignment_id = str(record.get("id"))
-        if assignment_id in done_ids:
+    groups: Dict[str, List[Dict[str, Any]]] = {name: [] for name in GROUPS}
+    for row in store.open_assignments(conn) + store.open_planner(conn):
+        due = parse_when(row["due_at"])
+        kind = classify(row.get("plannable_type") or "assignment", row["title"] or "")
+        group, note = _place(row, kind, due, actions.get(str(row["id"])), reference)
+        if group is None:
             continue
-
-        due = parse_when(record.get("due_at"))
-        if due is None:
-            continue
-        hours = hours_until(due, reference)
-        if hours is None or due < lookback or due > horizon:
-            continue
-
-        course_id = str(record.get("course_id") or "")
+        course = by_id.get(str(row["course_id"] or ""), {})
         scored = score_item(
-            title=record.get("name") or "Untitled assignment",
-            kind="assignment",
+            title=row["title"] or "",
+            kind=row.get("plannable_type") or "assignment",
             due=due,
-            points_possible=_float(record.get("points_possible")),
-            course_score=course_scores.get(course_id),
-            missing=bool(record.get("missing")),
+            points_possible=row["points"],
+            course_score=course.get("score"),
             now=reference,
         )
-        scored.update(
+        groups[group].append(
             {
-                "course": course_names.get(course_id, ""),
-                "course_id": course_id,
-                "url": record.get("html_url") or "",
-                "source": "assignment",
-                "points": _float(record.get("points_possible")),
-                "submitted": False,
-                "missing": bool(record.get("missing")),
+                "id": str(row["id"]),
+                "title": row["title"] or "Untitled",
+                "course": course.get("name", ""),
+                "course_id": course.get("id", ""),
+                "kind": kind,
+                "due": due.isoformat() if due else None,
+                "date": due.astimezone().date().isoformat() if due else None,
+                "hours": scored["hours"],
+                "points": row["points"],
+                "missing": bool(row["missing"]),
+                "url": urljoin(base + "/", row["html_url"]) if row["html_url"] else "",
+                "group": group,
+                "note": note,
+                "restorable": str(row["id"]) in actions,
+                "score": scored["score"],
+                "reasons": scored["reasons"],
             }
         )
 
-        if hours < 0:
-            if scored["missing"]:
-                overdue.append(scored)
-            else:
-                scored["score"] = float(scored["score"]) * 0.15
-                scored["reasons"] = ["past due, but Canvas records no submission — may be collected in class"]
-                stale.append(scored)
-        else:
-            upcoming.append(scored)
+    for name, items in groups.items():
+        items.sort(key=lambda item: (item["due"] or "", item["course"], item["title"]))
+        if name in ("late", "check"):
+            items.reverse()  # the most recent is the most likely to still count
 
-    for row in store.upcoming_planner(conn):
-        record = dict(row)
-        ptype = record.get("plannable_type") or ""
-        if ptype in IGNORED_PLANNER_TYPES:
-            continue
-        if ptype in ("assignment", "quiz") and str(record.get("plannable_id")) in covered:
-            # Already represented by the richer assignments table.
-            continue
-        if str(record.get("plannable_id")) in done_ids:
-            continue
-
-        due = parse_when(record.get("due_at"))
-        if due is None:
-            continue
-        hours = hours_until(due, reference)
-        if hours is None or due < lookback or due > horizon:
-            continue
-
-        course_id = str(record.get("course_id") or "")
-        submitted = _planner_submitted(record.get("raw_json"))
-        if submitted:
-            continue
-
-        scored = score_item(
-            title=record.get("title") or "Untitled",
-            kind=ptype or "task",
-            due=due,
-            course_score=course_scores.get(course_id),
-            now=reference,
-        )
-        scored.update(
-            {
-                "course": course_names.get(course_id, ""),
-                "course_id": course_id,
-                "url": record.get("html_url") or "",
-                "source": ptype or "planner",
-                "points": None,
-                "submitted": False,
-                "missing": False,
-            }
-        )
-        if hours < 0:
-            scored["score"] = float(scored["score"]) * 0.15
-            scored["reasons"] = ["past due — to-do or event with no submission"]
-            stale.append(scored)
-        else:
-            upcoming.append(scored)
-
-    overdue.sort(key=lambda item: (-float(item["score"]), item.get("due") or ""))
-    upcoming.sort(key=lambda item: (-float(item["score"]), item.get("due") or ""))
-    stale.sort(key=lambda item: item.get("due") or "")
-
-    # Put the student's own files on the work they belong to, so the briefing
-    # can say "this is already on your Mac" instead of only "this is due".
-    library = store.doc_search_rows(conn)
-    for item in overdue + upcoming + stale:
-        item["files"] = docmatch.match(library, item.get("title") or "", item.get("course") or "", limit=3)
-
-    urgent = [i for i in upcoming if 0 <= (i.get("hours") or 0) <= urgent_hours]
-    this_week = [i for i in upcoming if urgent_hours < (i.get("hours") or 0) <= horizon_days * 24]
-
-    # "Start here" only ever contains work you actually owe.
-    top = (overdue + urgent)[:3]
-
-    docs = [dict(row) for row in store.doc_rows(conn, limit=60)]
-    doc_signals = []
-    for doc in docs:
-        signals = []
-        try:
-            signals = json.loads(doc.get("signals") or "[]")
-        except (TypeError, ValueError):
-            pass
-        doc_signals.append(
-            {
-                "title": doc.get("title") or "",
-                "path": doc.get("path") or "",
-                "signals": signals[:8],
-                "excerpt": (doc.get("excerpt") or "")[:240],
-            }
-        )
-
+    actionable = [i for name in DUE_SOON for i in groups[name] if i["kind"] != "event"]
+    ahead = [i for i in groups["later"] if i["kind"] != "event"]
+    focus = max(actionable, key=lambda i: i["score"]) if actionable else ahead[0] if ahead else None
+    headline, detail = _headline(groups, bool(courses))
     return {
         "generated_at": reference,
-        "horizon_days": horizon_days,
-        "urgent_hours": urgent_hours,
-        "overdue": overdue[:10],
-        "overdue_count": len(overdue),
-        "urgent": urgent[:12],
-        "week": this_week[:15],
-        "stale": stale[:STALE_LIMIT],
-        "stale_count": len(stale),
-        "all_items": upcoming,
-        "top": top,
+        "headline": headline,
+        "detail": detail,
+        "focus": focus,
+        "groups": groups,
         "courses": courses,
-        "course_scores": course_scores,
-        "docs": doc_signals[:20],
-        "doc_count": len(docs),
     }
 
 
-def _planner_submitted(raw_json: Optional[str]) -> bool:
-    """Planner items sometimes carry a submissions block. Trust it if present."""
-    if not raw_json:
-        return False
-    try:
-        data = json.loads(raw_json)
-    except (TypeError, ValueError):
-        return False
-    submissions = data.get("submissions")
-    if isinstance(submissions, dict):
-        if submissions.get("submitted") or submissions.get("graded") or submissions.get("excused"):
-            return True
-    return False
+def _place(
+    row: Dict[str, Any],
+    kind: str,
+    due: Optional[datetime],
+    action: Optional[str],
+    now: datetime,
+) -> Tuple[Optional[str], str]:
+    """Which group an open item belongs in, and what to say about it."""
+    lock = parse_when(row.get("lock_at"))
+    closed = lock is not None and lock <= now
+    note = "Handed back to do again" if row.get("redo") else ""
+
+    if due is None:
+        group = None if closed else "undated"
+    elif due >= now:
+        days = (due.astimezone().date() - now.astimezone().date()).days
+        group = (
+            "today" if days == 0 else "tomorrow" if days == 1 else "week" if days <= 7 else "later"
+        )
+    elif kind == "event":
+        group = None
+    else:
+        recent = now - due <= timedelta(days=LATE_DAYS)
+        if row["missing"] or row.get("redo"):
+            group = "late" if recent and not closed else "check"
+            if closed:
+                note = "Closed in Canvas. Ask your teacher if they will still take it."
+        else:
+            group = "check" if recent else None
+            note = "Canvas shows nothing handed in, but does not call it missing."
+
+    if group and (action or row["checked_off"]):
+        note = {"done": "You marked it done", "hidden": "You hid it"}.get(
+            action or "", "Ticked off in Canvas"
+        )
+        group = "away"
+    return group, note
 
 
-def _float(value: Any) -> Optional[float]:
-    if value is None or value == "":
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+def _headline(groups: Dict[str, List[Dict[str, Any]]], synced: bool) -> Tuple[str, str]:
+    late, today, tomorrow, week = (len(groups[name]) for name in DUE_SOON)
+    if not synced:
+        return "Nothing here yet", ""
+    if today:
+        headline = "{} due today".format(_things(today))
+    elif late:
+        headline = "{} late".format(_things(late))
+    elif tomorrow or week:
+        headline = "Nothing due today"
+    else:
+        return "Nothing due in the next week", ""
+    rest = []
+    if today and late:
+        rest.append("{} late".format(late))
+    if not today and late:
+        rest.append("nothing due today")
+    if tomorrow:
+        rest.append("{} due tomorrow".format(tomorrow))
+    if week:
+        rest.append(
+            "{} more this week".format(week)
+            if today or tomorrow
+            else "{} due this week".format(week)
+        )
+    text = ", ".join(rest)
+    return headline, text[:1].upper() + text[1:]
+
+
+def _things(count: int) -> str:
+    return "1 thing" if count == 1 else "{} things".format(count)
+
+
+def course_table(conn: Any) -> List[Dict[str, Any]]:
+    """Current courses with a grade: the published one, or worked out from scores."""
+    estimates = store.grade_estimates(conn)
+    table = []
+    for row in store.course_rows(conn):
+        estimate = estimates.get(str(row["id"]))
+        published = row["current_score"]
+        table.append(
+            {
+                "id": str(row["id"]),
+                "name": row["name"] or "Course",
+                "score": published if published is not None else (estimate or {}).get("percent"),
+                "estimated": published is None and estimate is not None,
+                "graded": (estimate or {}).get("graded", 0),
+            }
+        )
+    return table

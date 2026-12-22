@@ -19,7 +19,6 @@ import shutil
 import subprocess
 import zlib
 from pathlib import Path
-from typing import Optional
 
 TEXT_EXTENSIONS = {
     ".txt",

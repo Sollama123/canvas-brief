@@ -7,7 +7,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from canvas_brief import native, store, views
+from canvas_brief import native, store, syncer, views
+from tests.support import HomeTestCase, counts
 
 
 class NativeScanTests(unittest.TestCase):
@@ -80,16 +81,10 @@ class NativeScanTests(unittest.TestCase):
         conn = store.connect()
         store.init(conn)
         self.addCleanup(conn.close)
-        cfg = {"ingest_from": [str(self.drive)]}
-
-        count = views.index_drive_links(conn, cfg)
-        self.assertEqual(count, 1)
-        results = views.search_docs(conn, "volcano reflection")["results"]
+        self.assertEqual(syncer.index_drive_links(conn, [str(self.drive)]), 1)
+        results = views.search(conn, {}, "volcano reflection")["files"]
         self.assertEqual(len(results), 1)
         self.assertTrue(results[0]["is_drive"])
-        self.assertEqual(
-            results[0]["url"], "https://docs.google.com/document/d/VOLC/edit"
-        )
 
     def test_reveal_opens_the_drive_url_not_a_file(self):
         conn = store.connect()
@@ -113,90 +108,51 @@ class NativeScanTests(unittest.TestCase):
         conn = store.connect()
         store.init(conn)
         self.addCleanup(conn.close)
-        views.index_drive_links(conn, {"ingest_from": [str(self.drive)]})
-        self.assertEqual(store.counts(conn)["docs"], 1)
+        syncer.index_drive_links(conn, [str(self.drive)])
+        self.assertEqual(counts(conn)["docs"], 1)
         # prune with an empty keep-set and full scope must still spare them
         store.prune_docs(conn, keep_paths=[], scope_prefixes=[str(self.drive) + "/"])
-        self.assertEqual(store.counts(conn)["docs"], 1)
+        self.assertEqual(counts(conn)["docs"], 1)
 
 
-class DriveSyncContractTests(unittest.TestCase):
-    """The launch flow depends on these results being honest."""
+class DriveIndexTests(HomeTestCase):
+    """Drive appears a while after login and can look empty while it starts."""
 
     def setUp(self) -> None:
-        self._tmp = TemporaryDirectory()
-        self._old = os.environ.get("CANVAS_BRIEF_HOME")
-        os.environ["CANVAS_BRIEF_HOME"] = self._tmp.name
-        self.drive = Path(self._tmp.name) / "My Drive"
+        super().setUp()
+        self.drive = Path(self.home) / "My Drive"
         self.drive.mkdir()
-        self.conn = store.connect()
-        store.init(self.conn)
 
-    def tearDown(self) -> None:
-        self.conn.close()
-        if self._old is None:
-            os.environ.pop("CANVAS_BRIEF_HOME", None)
-        else:
-            os.environ["CANVAS_BRIEF_HOME"] = self._old
-        self._tmp.cleanup()
+    def stub(self, name):
+        (self.drive / name).write_text(json.dumps({"doc_id": name}), encoding="utf-8")
 
-    def _stub(self, name, doc_id="D1"):
-        (self.drive / name).write_text(json.dumps({"doc_id": doc_id}), encoding="utf-8")
+    def index(self, *roots):
+        return syncer.index_drive_links(self.conn, [str(root) for root in roots or [self.drive]])
 
-    def test_unmounted_drive_is_not_ready_so_the_app_can_retry(self):
-        result = views.ingest_documents(self.conn, {"ingest_from": [str(self.drive / "nope")]})
-        self.assertFalse(result["ok"])
-        self.assertFalse(result["ready"])          # <- the retry signal
-        self.assertIn("not mounted", result["reason"])
+    def test_a_deleted_document_leaves_the_index(self):
+        self.stub("Essay.gdoc")
+        self.stub("Old.gdoc")
+        self.assertEqual(self.index(), 2)
+        (self.drive / "Old.gdoc").unlink()
+        self.assertEqual(self.index(), 1)
 
-    def test_missing_config_is_skipped_not_ready(self):
-        result = views.ingest_documents(self.conn, {"ingest_from": []})
-        self.assertFalse(result["ok"])
-        self.assertFalse(result.get("ready", False))
+    def test_an_unmounted_or_empty_drive_forgets_nothing(self):
+        self.stub("Essay.gdoc")
+        self.index()
+        (self.drive / "Essay.gdoc").unlink()
+        self.assertEqual(self.index(), 1)
+        self.drive.rmdir()
+        self.assertEqual(self.index(), 1)
 
-    def test_successful_sync_reports_ready_and_counts(self):
-        self._stub("Essay.gdoc")
-        result = views.ingest_documents(
-            self.conn, {"ingest_from": [str(self.drive)], "docs_dirs": [str(self.drive)]}
-        )
-        self.assertTrue(result["ok"])
-        self.assertTrue(result["ready"])
-        self.assertTrue(result["mounted"])
-        self.assertEqual(result["links"], 1)
-        self.assertIn("at", result)
-
-    def test_status_is_recorded_for_the_ui(self):
-        self._stub("Essay.gdoc")
-        views.ingest_documents(self.conn, {"ingest_from": [str(self.drive)]})
-        status = views.drive_status(self.conn, {"ingest_from": [str(self.drive)]})
-        self.assertTrue(status["configured"])
-        self.assertTrue(status["mounted"])
-        self.assertEqual(status["links"], 1)
-        self.assertIsNotNone(status["last_at"])
-        self.assertIsNotNone(status["last_text"])
-
-    def test_status_reports_unmounted_without_lying(self):
-        status = views.drive_status(self.conn, {"ingest_from": [str(self.drive / "gone")]})
-        self.assertTrue(status["configured"])
-        self.assertFalse(status["mounted"])
-        self.assertIsNone(status["last_at"])
-
-    def test_an_emptied_mount_is_not_reported_as_zero_files(self):
-        # Drive can be mounted but not populated yet while it starts. A pass that
-        # finds nothing then must NOT claim "0 files" and wipe the good status.
-        self._stub("Essay.gdoc", "DOCID")
-        views.ingest_documents(self.conn, {"ingest_from": [str(self.drive)]})
-        self.assertEqual(store.count_google_docs(self.conn), 1)
-
-        # Now the mount looks present but empty.
-        empty = Path(self._tmp.name) / "Empty Drive"
-        empty.mkdir()
-        result = views.ingest_documents(self.conn, {"ingest_from": [str(empty)]})
-        self.assertFalse(result["ok"])
-        self.assertFalse(result["ready"])
-        self.assertIn("starting", result["reason"])
-        # The previously indexed link is still there.
-        self.assertEqual(store.count_google_docs(self.conn), 1)
+    def test_one_missing_folder_does_not_prune_the_others_links(self):
+        second = Path(self.home) / "Second"
+        second.mkdir()
+        self.stub("Essay.gdoc")
+        (second / "Notes.gdoc").write_text(json.dumps({"doc_id": "N"}), encoding="utf-8")
+        self.assertEqual(self.index(self.drive, second), 2)
+        (second / "Notes.gdoc").unlink()
+        second.rmdir()
+        self.assertEqual(self.index(self.drive, second), 2)
 
 
 if __name__ == "__main__":

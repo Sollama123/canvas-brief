@@ -1,11 +1,13 @@
 # Canvas App
 
-Talk, and get one merged, private to-do list. One SwiftUI app for iPhone, iPad and Mac (26.0+), a web app, and a shared Rust privacy core.
+Talk or type, and get one merged, private to-do list next to your school work. One SwiftUI app for iPhone, iPad and Mac (26.0+), a web app, and a shared Rust core.
+
+Part of [canvas-brief](../README.md), which is no longer maintained. Nothing here is deployed or in an app store.
 
 - **Talk for as long as you like.** Speech is transcribed **on the iPhone** (Apple SpeechAnalyzer). Audio is never stored or uploaded.
 - **One list, no duplicates.** An AI turns the ramble into operations (add, update, merge, complete, cancel). The Rust change engine applies them with fuzzy de-duplication, and every update can be undone.
 - **Cross-referenced.** Spoken tasks link to real items in Canvas, Google Classroom, Moodle, Apple Reminders, Calendar (including Google Calendar and Notion Calendar accounts), Notion and Google Tasks, plus any remote MCP server.
-- **School tab.** Grades, missing work, announcements and per-course scores. Works with Canvas, Classroom, Moodle, or none of them.
+- **School tab.** Opens first when a school is connected: what is late, due today and next. Grades, missing work, announcements and per-course scores. Works with Canvas, Classroom, Moodle, or none of them.
 - **Study Plan.** Fits due work into free study hours around your calendar, earliest deadline first, flags what won't fit, and exports blocks to a "Study Plan" calendar. Runs locally in Rust.
 - **Learned study-time estimates.** Log time with the timer (it keeps running in the tab bar) or by hand. When you finish a task, its logged time trains a small on-device model (a one-layer network on log-minutes over title words and course, starting from a rule-based guess). Similar assignments then get better estimates, and the Study Plan schedules what's left.
 - **Repeating tasks.** Say "gym every weekday at 7" or pick Repeat (daily, weekdays, weekly, every 2 weeks, monthly). Finishing one schedules the next; undo takes both back.
@@ -68,6 +70,7 @@ Requirements: Xcode 26, Rust (rustup), Node 24. Nothing here deploys anything.
 ./scripts/build-core.sh        # Rust core for iOS, iOS Simulator and macOS + Swift bindings
 open ios/CanvasApp.xcodeproj   # set your Team, run on iPhone, iPad or My Mac
 cargo test --workspace --exclude canvas_core_wasm
+./scripts/canvas-test.sh      # the Canvas client against a stubbed network
 ./scripts/voice-test.sh       # spoken audio through the real Transcriber: Done keeps every word
 ```
 
@@ -83,16 +86,9 @@ cargo install wasm-bindgen-cli --version 0.2.130 && rustup target add wasm32-unk
 cd web && npm install && npm run dev    # landing page at /, app at /app/ (add ?demo on first run for sample data)
 ```
 
-Tasks, lists, smart lists, search, details, repeat, snooze, study time, the study plan and progress all run on the same Rust core as the Apple apps. Open Progress for daily goal rings, your streak, streak freezes, weekly history and awards. Goals and progress stay in this browser. The database is sealed with AES-256-GCM in IndexedDB under a non-extractable WebCrypto key. No AI and no voice on the web yet: a browser can't conceal student data as reliably as the Apple apps (no NLTagger), so nothing is sent anywhere. The production build adds a strict Content-Security-Policy meta tag; a host must also send `frame-ancestors 'none'`, HSTS and `Cross-Origin-Opener-Policy` as headers.
+**Canvas on the web:** a browser may not call the Canvas API directly, so the web app imports Canvas's calendar feed. In Canvas: Calendar > Calendar Feed, download the `.ics` file, then pick it under Today or Settings. The file is read in the browser. It has no grades and does not say what was handed in.
 
-### Server (scaffold, local only)
-
-```bash
-docker compose up -d db        # optional: Postgres with server/migrations applied
-cargo run -p canvas_server     # http://127.0.0.1:8080/health
-```
-
-Only `/health` and Slack request signing work. Every `/v1` route answers 501 until sync is built. The schema is in `server/migrations/0001_init.sql`, the wire types in `proto/`, the unpublished Slack app manifest in `slack/manifest.yml`.
+Tasks, lists, smart lists, search, details, repeat, snooze, study time, the study plan and progress all run on the same Rust core as the Apple apps. Open Progress for daily goal rings, your streak, streak freezes, weekly history and awards. Goals and progress stay in this browser. The database is sealed with AES-256-GCM in IndexedDB under a non-extractable WebCrypto key. A browser can still clear its storage, so Settings has a backup you can save and restore. No AI and no voice on the web: a browser can't conceal student data as reliably as the Apple apps (no NLTagger), so nothing is sent anywhere. The production build adds a strict Content-Security-Policy meta tag; a host must also send `frame-ancestors 'none'`, HSTS and `Cross-Origin-Opener-Policy` as headers. Build with `SITE_URL=https://example.org npm run build` to add the canonical address, link preview image and sitemap for that host.
 
 ## Connecting things (all optional)
 
@@ -115,28 +111,25 @@ core/                 Rust crate canvas_core (UniFFI for Swift; feature "ffi")
   src/plan.rs         study planner
   src/estimate.rs     study-time estimator that learns from logged time
 core-wasm/            wasm-bindgen wrapper of core for the web app
-proto/                sync wire types (draft)
-server/               Axum sync server scaffold, Postgres schema, Slack signing
 ios/CanvasApp/        SwiftUI app for iPhone, iPad and Mac
   AI/                 OpenRouter / own server, Apple on-device model, prompts, pipeline (Brain)
   Integrations/       Canvas, Classroom, Moodle, EventKit, Notion, Google, MCP
   Privacy/            on-device speech, entity detection
   Views/              Talk, Tasks, School, Study Plan, Sources, Settings
 web/                  landing page (index.html) and web app (app/, Svelte 5 + Vite)
-slack/manifest.yml    Slack app manifest (not published)
-scripts/              build-core.sh, build-web-core.sh
+scripts/              build-core.sh, build-web-core.sh, canvas-test.sh, voice-test.sh
 ```
 
 ## Performance notes
 
-- Canvas list endpoints follow `Link` pagination (no more silently truncated lists).
+- Canvas list endpoints follow `Link` pagination to the end or report an error, and wait when Canvas throttles.
 - School platforms load in parallel, each platform's courses, missing work and announcements in parallel, and results are reused for 5 minutes when switching tabs.
 - Google Classroom assignments are cached for 2 minutes (courses, missing work and cross-referencing share one fetch); Notion database schemas for 10 minutes; connected MCP servers for 5 minutes; Google access tokens until shortly before they expire.
 - The Rust core is built with `opt-level = 3` and LTO; the UI keeps only the newest 150 messages in memory.
 
 ## Roadmap
 
-See [docs/ROADMAP.md](docs/ROADMAP.md): iPad, Mac, web app, Slack, accounts, sharing and end-to-end encrypted sync. Nothing is deployed yet.
+See [docs/ROADMAP.md](docs/ROADMAP.md): the original plan for accounts, sharing and end-to-end encrypted sync. None of that is built.
 
 ## Status
 
@@ -144,6 +137,5 @@ See [docs/ROADMAP.md](docs/ROADMAP.md): iPad, Mac, web app, Slack, accounts, sha
 - **iPad:** built and run in the iPad Pro 11-inch simulator (sidebar-adaptable tabs, record bar).
 - **Mac:** builds for macOS 26 (universal Rust core, menu commands ⌘N and ⌘R, floating record bar). Not yet launched with a signed build.
 - **Web:** built and run locally with the production CSP (add, complete, details, study plan, phone layout, data survives reload).
-- **Server:** scaffold only; Slack signature verification tested against Slack's published example.
 
 **Not yet verified on real hardware:** microphone and on-device transcription, Apple Intelligence mode, Face ID, EventKit writes, Google OAuth, and live Canvas, Classroom and Moodle accounts.

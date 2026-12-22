@@ -4,18 +4,20 @@ import Foundation
 /// the Keychain and only ever talks to your school's Canvas server.
 struct CanvasLMS: SchoolSource {
     var sourceName: String { "Canvas" }
+    var idPrefix: String { "canvas" }
     let base: URL
     let token: String
 
     init?(baseURL: String, token: String?) {
         var s = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !s.isEmpty, !s.hasPrefix("http://"), !s.hasPrefix("https://") { s = "https://" + s }
+        if !s.isEmpty, !s.contains("://") { s = "https://" + s }
         // Keep scheme, host and port only, so pasting https://school.edu/login works.
         guard let token, let url = URL(string: s), let host = url.host(), !host.isEmpty else { return nil }
         var parts = URLComponents()
-        parts.scheme = url.scheme
+        // The token must not cross a network unencrypted; plain http is for a server on this device.
+        parts.scheme = ["localhost", "127.0.0.1"].contains(host) ? url.scheme : "https"
         parts.host = host
-        parts.port = url.port
+        parts.port = parts.scheme == url.scheme ? url.port : nil
         guard let root = parts.url else { return nil }
         base = root
         self.token = token
@@ -47,6 +49,7 @@ struct CanvasLMS: SchoolSource {
             let id = row["plannable_id"].map { "\($0)" } ?? UUID().uuidString
             let submissions = row["submissions"] as? [String: Any]
             let done = (submissions?["submitted"] as? Bool ?? false)
+                || (submissions?["graded"] as? Bool ?? false) // paper hand-ins are graded, never "submitted"
                 || (submissions?["excused"] as? Bool ?? false)
                 || ((row["planner_override"] as? [String: Any])?["marked_complete"] as? Bool ?? false)
             let link = (row["html_url"] as? String).flatMap { URL(string: $0, relativeTo: base)?.absoluteString }
@@ -82,7 +85,7 @@ struct CanvasLMS: SchoolSource {
         return SchoolAssignment(
             id: "canvas:assignment:\(id)", courseID: "canvas:\(course)", name: a["name"] as? String ?? "Assignment",
             due: Due.fromISO8601(a["due_at"] as? String), points: a["points_possible"] as? Double,
-            score: sub?["score"] as? Double, submitted: sub?["submitted_at"] is String || state == "submitted" || state == "graded",
+            score: sub?["score"] as? Double, submitted: sub?["submitted_at"] is String || state == "submitted" || state == "graded" || sub?["excused"] as? Bool ?? false,
             graded: state == "graded", missing: missing || (sub?["missing"] as? Bool ?? false),
             late: sub?["late"] as? Bool ?? false, url: a["html_url"] as? String
         )

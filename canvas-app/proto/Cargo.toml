@@ -1,9 +1,0 @@
-[package]
-name = "canvas_proto"
-version = "0.1.0"
-edition = "2021"
-publish = false
-description = "Wire types shared by clients and the sync server. No crypto here: every payload is ciphertext."
-
-[dependencies]
-serde = { version = "1", features = ["derive"] }

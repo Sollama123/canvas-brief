@@ -26,6 +26,11 @@ export function isOverdue(s, now = new Date()) {
   return hasTime(s) ? d < now : d < startOfDay(now);
 }
 
+// Building a formatter costs far more than using one, and every row needs two.
+const WEEKDAY_NAME = new Intl.DateTimeFormat(undefined, { weekday: 'long' });
+const DATE = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+const TIME = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+
 /** "Today, 11:59 PM", "Tomorrow", "Friday", "Dec 9". */
 export function label(s, now = new Date()) {
   const d = parse(s);
@@ -35,9 +40,9 @@ export function label(s, now = new Date()) {
     n === 0 ? 'Today'
     : n === 1 ? 'Tomorrow'
     : n === -1 ? 'Yesterday'
-    : n > 1 && n < 7 ? d.toLocaleDateString(undefined, { weekday: 'long' })
-    : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-  return hasTime(s) ? `${day}, ${d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}` : day;
+    : n > 1 && n < 7 ? WEEKDAY_NAME.format(d)
+    : DATE.format(d);
+  return hasTime(s) ? `${day}, ${TIME.format(d)}` : day;
 }
 
 export const BUCKETS = ['Overdue', 'Today', 'Tomorrow', 'Next 7 Days', 'Later', 'No Date'];

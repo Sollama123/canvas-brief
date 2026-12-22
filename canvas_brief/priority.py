@@ -1,13 +1,7 @@
 from __future__ import annotations
 
-import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
-
-# How many hours out something is decides most of the ordering. Anything already
-# past due outranks everything, because Canvas will happily keep showing you a
-# zero until you deal with it.
-OVERDUE = 10000.0
 
 
 def parse_when(value: Any) -> Optional[datetime]:
@@ -36,23 +30,31 @@ def hours_until(when: Optional[datetime], now: Optional[datetime] = None) -> Opt
 
 
 TYPE_KEYWORDS = (
-    ("exam", ("exam", "midterm", "final exam", "practical")),
-    ("quiz", ("quiz", "quizlet", "checkpoint")),
-    ("project", ("project", "portfolio", "presentation", "capstone")),
-    ("essay", ("essay", "paper", "report", "writing", "draft")),
-    ("discussion", ("discussion", "post", "reply", "forum")),
+    ("exam", {"exam", "exams", "midterm", "midterms", "test", "practical"}),
+    ("quiz", {"quiz", "quizzes", "checkpoint"}),
+    ("project", {"project", "portfolio", "presentation", "capstone"}),
+    ("essay", {"essay", "paper", "report", "draft"}),
+    ("discussion", {"discussion", "post", "reply", "forum"}),
 )
+
+CANVAS_KINDS = {
+    "discussion_topic": "discussion",
+    "assessment_request": "review",
+    "calendar_event": "event",
+    "planner_note": "note",
+    "wiki_page": "page",
+}
 
 
 def classify(kind: str, title: str) -> str:
     """Guess what kind of work this is, to weight it sensibly."""
-    lowered = (title or "").lower()
+    if kind in ("calendar_event", "planner_note"):
+        return CANVAS_KINDS[kind]
+    words = set("".join(c if c.isalnum() else " " for c in (title or "").lower()).split())
     for label, needles in TYPE_KEYWORDS:
-        if any(needle in lowered for needle in needles):
+        if words & needles:
             return label
-    if kind in ("quiz", "discussion_topic", "assignment"):
-        return kind
-    return "task"
+    return CANVAS_KINDS.get(kind, kind or "note")
 
 
 TYPE_WEIGHT = {
@@ -62,28 +64,31 @@ TYPE_WEIGHT = {
     "quiz": 1.25,
     "assignment": 1.0,
     "discussion": 0.85,
-    "task": 0.7,
-    "other": 0.6,
+    "review": 0.85,
+    "event": 0.2,
 }
 
 
 def urgency_points(hours: Optional[float]) -> float:
+    """How close the deadline is decides most of the ordering.
+
+    Late work sits between "due today" and "due this week", and sinks as it ages:
+    a deadline that can still be met comes before one that is already gone.
+    """
     if hours is None:
         return 40.0
     if hours < 0:
-        return OVERDUE
-    if hours <= 6:
-        return 900.0
-    if hours <= 18:
-        return 700.0
-    if hours <= 36:
-        return 560.0
-    if hours <= 72:
-        return 420.0
-    if hours <= 24 * 7:
-        return 260.0
-    if hours <= 24 * 14:
-        return 130.0
+        return 640.0 if hours >= -72 else 480.0 if hours >= -168 else 280.0
+    for limit, points in (
+        (6, 900.0),
+        (18, 760.0),
+        (36, 580.0),
+        (72, 420.0),
+        (168, 260.0),
+        (336, 130.0),
+    ):
+        if hours <= limit:
+            return points
     return 60.0
 
 
@@ -94,8 +99,6 @@ def score_item(
     due: Optional[datetime],
     points_possible: Optional[float] = None,
     course_score: Optional[float] = None,
-    missing: bool = False,
-    already_done: bool = False,
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """Produce a sortable score plus human-readable reasons.
@@ -104,124 +107,42 @@ def score_item(
     explainable and stable. "Why is this first?" always has an answer.
     """
     hours = hours_until(due, now)
-    base = urgency_points(hours)
     work_type = classify(kind, title)
-    multiplier = TYPE_WEIGHT.get(work_type, 0.7)
-
-    score = base * multiplier
+    score = urgency_points(hours) * TYPE_WEIGHT.get(work_type, 0.7)
     reasons: List[str] = []
 
-    if hours is not None and hours < 0:
-        reasons.append("already overdue by {}".format(_human_ago(-hours)))
-    elif hours is not None and hours <= 24:
-        reasons.append("due in {}".format(_human_ago(hours)))
-
-    if work_type in ("exam", "quiz"):
-        reasons.append("exams need runway, not last-minute reading")
-    if work_type in ("project", "essay"):
-        reasons.append("long-form work benefits from an early start")
-
-    if missing:
-        score += 400.0
-        reasons.append("nothing submitted yet")
-
-    if already_done:
-        score *= 0.25
-        reasons.append("already submitted")
-
+    if hours is not None:
+        reasons.append(
+            "{} late".format(span(-hours)) if hours < 0 else "due in {}".format(span(hours))
+        )
+    if work_type in ("exam", "project", "essay") and hours is not None and hours > 24:
+        reasons.append("this kind of work goes better with an early start")
     if points_possible:
-        # Heavy assignments are worth more of your grade; scale gently so a
-        # 500-point final does not drown a 10-point quiz due tonight.
-        weight_bonus = min(220.0, (points_possible ** 0.5) * 6.0)
-        score += weight_bonus
+        # Scale gently, so a 500-point final next week does not drown a
+        # 10-point quiz due tonight.
+        score += min(220.0, (points_possible**0.5) * 6.0)
         if points_possible >= 100:
-            reasons.append("{:g} points at stake".format(points_possible))
-
-    if course_score is not None:
-        if course_score < 70:
-            score += 180.0
-            reasons.append("current grade {:.0f}% needs attention".format(course_score))
-        elif course_score < 80:
-            score += 80.0
-            reasons.append("grade sits at {:.0f}%".format(course_score))
+            reasons.append("worth {:g} points".format(points_possible))
+    if course_score is not None and course_score < 80:
+        score += 180.0 if course_score < 70 else 80.0
+        reasons.append("your grade there is {:.0f}%".format(course_score))
 
     return {
-        "title": title,
-        "kind": kind,
         "work_type": work_type,
-        "due": due.isoformat() if due else None,
         "hours": hours,
         "score": round(score, 2),
         "reasons": reasons,
     }
 
 
-def _human_ago(hours: float) -> str:
+def span(hours: float) -> str:
+    """A length of time in the words people use for it."""
     if hours < 1:
-        return "{} min".format(max(1, int(hours * 60)))
-    if hours < 48:
-        return "{:.0f} hours".format(hours)
-    days = hours / 24.0
-    if days < 14:
-        return "{:.0f} days".format(days)
-    return "{:.0f} weeks".format(days / 7.0)
-
-
-DATE_PATTERNS = [
-    (re.compile(r"\b(\d{4}-\d{2}-\d{2})\b"), "iso"),
-    (
-        re.compile(
-            r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2})\b"
-        ),
-        "month",
-    ),
-    (re.compile(r"\b(Week|Module|Unit|Chapter|Ch\.?)\s*(\d{1,2})", re.I), "unit"),
-]
-
-SIGNAL_WORDS = (
-    "midterm",
-    "final",
-    "exam",
-    "quiz",
-    "project",
-    "essay",
-    "paper",
-    "presentation",
-    "lab",
-    "reading",
-    "syllabus",
-    "rubric",
-    "study guide",
-    "review sheet",
-)
-
-
-def find_signals(text: str, limit: int = 12) -> List[str]:
-    """Pull date-ish and topic-ish strings out of a document's text."""
-    if not text:
-        return []
-    found: List[str] = []
-    seen = set()
-
-    for pattern, flavour in DATE_PATTERNS:
-        for match in pattern.finditer(text):
-            snippet = match.group(0).strip()
-            if flavour == "month":
-                snippet = "{} {}".format(match.group(1), match.group(2))
-            key = snippet.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            found.append(snippet)
-            if len(found) >= limit:
-                return found
-
-    lowered = text.lower()
-    for word in SIGNAL_WORDS:
-        if word in lowered and word not in seen:
-            seen.add(word)
-            found.append(word)
-            if len(found) >= limit:
-                break
-
-    return found
+        count, unit = max(1, int(hours * 60)), "minute"
+    elif hours < 36:
+        count, unit = round(hours), "hour"
+    elif hours < 24 * 14:
+        count, unit = round(hours / 24.0), "day"
+    else:
+        count, unit = round(hours / (24.0 * 7)), "week"
+    return "{} {}{}".format(count, unit, "" if count == 1 else "s")

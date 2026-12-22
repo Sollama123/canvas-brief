@@ -40,6 +40,12 @@ Apple Fitness, not a game. Progress is derived from real work (finished tasks, l
 - Accent (blue default, indigo, purple, pink, red, orange, green, teal, graphite) sets the app tint and the window tint (UIKit menus). Lists and courses keep their own colours.
 - Mode: System, Light or Dark.
 
+## Web app
+- Same system colours, with darker or lighter variants for text and filled controls (`--link`, `--late`, `--solid`) so everything reads at 4.5:1 or better.
+- Sidebar of views and lists, one reading column, details on the right (full screen on phones). Icons are inline SVG outlines in `Icon.svelte`.
+- Today answers "what is due and what is next": overdue, today, tomorrow, next 7 days.
+- Undo instead of a question where possible; one dialog (`Ask.svelte`) for the rest.
+
 ## Rules
 - Native controls only: no custom navigation, toggles or pickers.
 - No decoration chrome: no gradients on surfaces, glass only where the system draws it.

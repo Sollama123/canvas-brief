@@ -1,7 +1,8 @@
 <script>
   import { app, focusGoals } from '../lib/app.svelte.js';
+  import Icon from './Icon.svelte';
 
-  let { compact = false, onopen } = $props();
+  let { compact = false } = $props();
   const art = import.meta.glob('../../../art/award-*.svg', { eager: true, query: '?url', import: 'default' });
   const awardArt = (id) => art[`../../../art/award-${id}.svg`];
   const dayDate = (day) => new Date(day * 86400000);
@@ -26,14 +27,14 @@
 {/snippet}
 
 {#if progress && compact}
-  <button class="summary" onclick={onopen}>
+  <a class="summary" href="#progress">
     {@render rings()}
     <span class="numbers">
       <strong>{remaining}</strong>
       <span>{progress.today_tasks}/{app.goals.tasks} {taskUnit}{app.goals.minutes ? ` · ${progress.today_minutes}/${app.goals.minutes} min` : ''}</span>
     </span>
     <span class="streak-count" class:active={progress.active_today}>{progress.streak}-day streak</span>
-  </button>
+  </a>
 {:else if progress}
   <div class="detail">
     <section aria-label="Today's progress" class="today">
@@ -54,8 +55,8 @@
         {#each progress.week as day (day.day)}
           <li aria-label={`${weekday.format(dayDate(day.day))}, ${day.tasks} tasks, ${day.minutes} minutes${day.frozen ? ', streak freeze' : ''}${day.goal_met ? ', rings closed' : ''}`}>
             <span aria-hidden="true">{weekday.format(dayDate(day.day))}</span>
-            <span aria-hidden="true" class="day" class:active={day.active} class:frozen={day.frozen}>
-              {day.goal_met ? '★' : day.active ? '✓' : day.frozen ? '❄' : ''}
+            <span aria-hidden="true" class="day" class:active={day.active} class:frozen={day.frozen} class:met={day.goal_met}>
+              {#if day.active || day.goal_met}<Icon name="check" size={16} />{:else if day.frozen}–{/if}
             </span>
           </li>
         {/each}
@@ -105,8 +106,8 @@
 {/if}
 
 <style>
-  .summary { width: 100%; display: flex; align-items: center; text-align: left; gap: 12px; border: 0;
-    border-radius: 12px; background: var(--bg); padding: 10px 12px; margin-block: 12px 14px; }
+  .summary { width: 100%; display: flex; align-items: center; gap: 12px; color: inherit; text-decoration: none;
+    border-radius: 12px; background: var(--bg); padding: 10px 12px; margin-block: 28px 0; }
   .summary:hover { background: var(--fill); }
   .numbers { display: grid; gap: 2px; flex: 1; }
   .numbers > span, .secondary { color: var(--secondary); }
@@ -117,7 +118,7 @@
     background: conic-gradient(var(--color) var(--closed), color-mix(in srgb, var(--color) 21%, transparent) 0);
     mask: radial-gradient(farthest-side, transparent 66%, #000 68%); }
   .ring.focus { --color: var(--cyan); inset: 21%; mask: radial-gradient(farthest-side, transparent 43%, #000 46%); }
-  .detail { display: grid; gap: 22px; max-width: var(--progress-width); margin-inline: auto; }
+  .detail { display: grid; gap: 22px; }
   .detail section + section { border-top: .5px solid var(--separator); padding-top: 18px; }
   .detail h2 { font: 700 20px var(--display); margin: 0 0 4px; }
   .detail p { margin: 0 0 12px; }
@@ -127,6 +128,7 @@
   .week { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; max-width: 380px; }
   .week li { display: grid; justify-items: center; gap: 4px; color: var(--secondary); font-size: 12px; }
   .day { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--fill); }
+  .day.met { outline: 2px solid var(--orange); outline-offset: 2px; }
   .day.active { background: var(--orange); color: #241600; }
   .day.frozen { color: var(--label); background: color-mix(in srgb, var(--cyan) 30%, transparent); }
   dl { display: grid; gap: 6px; margin: 14px 0 0; }

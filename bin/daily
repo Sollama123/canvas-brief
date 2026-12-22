@@ -1,5 +1,0 @@
-#!/bin/sh
-# Convenience wrapper: sync, then open the briefing.
-set -eu
-cd "$(dirname "$0")/.."
-exec python3 -m canvas_brief sync "$@"

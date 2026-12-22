@@ -19,30 +19,38 @@
   const time = $derived(hasTime(task.due) ? task.due.slice(11, 16) : '');
   const estimate = $derived(app.tasks && app.estimate(task.id));
 
+  const link = $derived(app.refs.get(task.ref_id)?.url);
+
+  // On a phone the details cover the list, so the keyboard and screen reader move with them.
+  function focusOnPhone(node) {
+    if (matchMedia('(max-width: 860px)').matches) node.focus();
+  }
+
   function setDay(value) {
+    if (value && value < '2000') return; // a year still being typed
     set({ due: value ? (time ? `${value}T${time}` : value) : null });
   }
   function setTime(value) {
     const d = day || format(new Date(), false);
     set({ due: value ? `${d}T${value}` : d });
   }
-  function setList(value) {
-    if (value !== '__new') return set({ list: value });
-    const name = prompt('New list name:')?.trim();
+  async function setList(e) {
+    const el = e.currentTarget;
+    if (el.value !== '__new') return set({ list: el.value });
+    const name = await app.ask({ title: 'New list', value: '', action: 'Move here' });
     if (name) set({ list: name });
+    else el.value = task.list;
   }
   function remove() {
-    if (confirm(`Delete “${task.title}”?`)) {
-      app.remove(task.id);
-      onclose();
-    }
+    app.remove(task);
+    onclose();
   }
   const mins = (m) => (m >= 60 ? `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''}` : `${m} min`);
 </script>
 
 <aside class="inspector" aria-label="Task details">
   <header>
-    <button class="link" onclick={onclose}>Done</button>
+    <button class="link" onclick={onclose} use:focusOnPhone>Done</button>
   </header>
 
   <div class="group">
@@ -55,10 +63,13 @@
               onchange={(e) => set({ notes: e.currentTarget.value })}></textarea>
   </div>
 
+  {#if link}<a class="button" href={link} target="_blank" rel="noreferrer">Open in Canvas</a>{/if}
+
   {#if task.status === 'open'}
     <div class="chips quick" role="group" aria-label="Due">
       {#each QUICK as [name, to]}
         <button class="chip" class:on={name === 'None' ? !task.due : task.due?.slice(0, 10) === quick(to)}
+                aria-pressed={name === 'None' ? !task.due : task.due?.slice(0, 10) === quick(to)}
                 onclick={() => set({ due: to === null ? null : hasTime(task.due) ? `${quick(to)}${task.due.slice(10)}` : quick(to) })}>{name}</button>
       {/each}
     </div>
@@ -82,8 +93,8 @@
         {/each}
       </div></div>
     <div class="row"><span class="label">List</span>
-      <select value={task.list} onchange={(e) => setList(e.currentTarget.value)} aria-label="List">
-        {#each app.lists as name}<option value={name}>{name}</option>{/each}
+      <select value={task.list} onchange={setList} aria-label="List">
+        {#each app.lists.includes(task.list) ? app.lists : [...app.lists, task.list] as name}<option value={name}>{name}</option>{/each}
         <option value="__new">New List…</option>
       </select></div>
   </div>
@@ -107,20 +118,21 @@
   <div class="group">
     <button class="link danger delete" onclick={remove}>Delete Task</button>
   </div>
-  {#if task.ref_id}<p class="footnote">Linked to an assignment in your school app.</p>{/if}
 </aside>
 
 <style>
   .inspector { background: var(--bg); border-left: .5px solid var(--separator); overflow-y: auto; padding: 8px 14px 40px; }
   header { display: flex; justify-content: flex-end; position: sticky; top: 0; background: var(--bg); z-index: 1; }
   .quick { flex-wrap: wrap; padding: 4px 0; gap: 6px; }
-  .chip { border: 0; background: var(--fill); color: var(--blue); border-radius: 16px; padding: 6px 12px; min-height: 32px; }
-  .chip.on { background: var(--blue); color: #fff; }
+  .chip { border: 0; background: var(--fill); color: var(--link); border-radius: 16px; padding: 6px 12px; min-height: 32px; }
+  .chip.on { background: var(--solid); color: #fff; }
   .seg { display: flex; background: var(--fill); border-radius: 8px; padding: 2px; gap: 2px; }
   .seg button { border: 0; background: none; border-radius: 6px; padding: 4px 10px; min-width: 40px; font-weight: 600; }
   .seg button.on { background: var(--card); box-shadow: 0 1px 2px rgba(0,0,0,.2); }
-  .title { width: 100%; border: 0; background: none; font: 600 17px var(--display); padding: 12px 14px; outline: none; }
-  .notes { width: 100%; border: 0; background: none; padding: 10px 14px; min-height: 80px; resize: vertical; outline: none; }
+  .title { width: 100%; border: 0; background: none; font: 600 17px var(--display); padding: 12px 14px; }
+  .notes { width: 100%; border: 0; background: none; padding: 10px 14px; min-height: 80px; resize: vertical; }
+  .title:focus-visible, .notes:focus-visible { outline-offset: -3px; border-radius: 12px; }
+  .button { display: block; text-align: center; margin: 0 0 8px; }
   .value { color: var(--secondary); }
   .chips { display: flex; gap: 4px; padding: 0 10px; border: 0; }
   .delete { width: 100%; text-align: center; }
